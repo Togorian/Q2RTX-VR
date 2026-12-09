@@ -34,7 +34,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 static struct {bool running,focused,tracking,failed,reference_refused,exit_requested,loss_pending;} xr;
 static struct {int active,state,key_dest;} cls;
 static struct {struct {bool valid;struct {struct {int pm_type;} pmove;int stats[2];} ps;} frame;} cl;
-static struct {bool ui_interrupted,ui_resume_request,ui_recovery_ready,ui_manual_resume582,ui_manual_pause,stopped,walk_ready,world_waiting,world_rebinding,headset_waiting,recenter_pending,handoff_position_pending,walk_release_required,audio_pending;
+static struct {bool ui_interrupted,ui_controller_only,ui_resume_request,ui_recovery_ready,ui_manual_resume582,ui_manual_pause,stopped,walk_ready,world_waiting,world_rebinding,headset_waiting,recenter_pending,handoff_position_pending,walk_release_required,audio_pending;
 unsigned ui_good_frames582;uint64_t ui_good_serial582;uint32_t ui_good_capture582,ui_good_input582,ui_good_actions582,ui_xr_epoch;
 struct {bool dead;} combat_state;struct {bool valid;} history;} b2_client;
 static b2c_state_t b2_controller;
@@ -130,6 +130,7 @@ static bool b2_resume_neutral256(uint32_t now)
 
 static void b2_interrupt_kind582(const char *reason, bool manual)
 {
+    b2_client.ui_controller_only=false;
     B2B_Invalidate();
     b2_headset_wait_unavailable();
     b2_resume_reset();
@@ -241,6 +242,7 @@ static void b2_finish_interruption256(bool accepted_pair,bool ended,bool rendere
             Com_Printf("B2_CONTROLLER_RESUME completion=%s; manual/menu intent unchanged.\n",accepted?"accepted":"refused");
         if (accepted) {
             b2_client.ui_interrupted = false;
+            b2_client.ui_controller_only = false;
             b2_client.ui_good_frames582 = 0;
             b2_client.ui_manual_resume582 = false;
             if (automatic) Com_Printf("VR tracking recovered; controls released, resuming.\n");

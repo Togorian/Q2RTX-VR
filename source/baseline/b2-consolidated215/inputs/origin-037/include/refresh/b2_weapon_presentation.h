@@ -34,10 +34,10 @@ typedef struct {
 } b2wp_record_t;
 bool B2WP_Preview(b2w_packet_t *packet, b2wp_source_t *source,
     uint32_t handle, const void *model, const b2w_game_api_t *game, uint32_t now);
-// A blocked result is game preview rejection after independent model/pose checks.
-// It grants no firing/presentation; callers must recheck inventory and lifecycle.
+// A rejected game preview may retain independently guarded movement. Only a
+// verified obstruction can retain Fire continuity. Neither result permits a shot.
 bool B2WP_TryPreview(b2w_packet_t *packet, b2wp_source_t *source,
-    uint32_t handle, const void *model, const b2w_game_api_t *game, uint32_t now, bool *blocked);
+    uint32_t handle, const void *model, const b2w_game_api_t *game, uint32_t now, bool *blocked, bool *move_only);
 bool B2WP_Publish(const b2w_packet_t *packet, const b2wp_source_t *source, uint32_t now);
 bool B2WP_CurrentAt(b2wp_record_t *out, uint32_t now);
 bool B2W_Presentation(b2wp_record_t *out);

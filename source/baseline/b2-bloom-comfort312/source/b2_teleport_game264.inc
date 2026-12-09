@@ -80,7 +80,7 @@ static bool b2tp_game_preview(const b2w_packet_t *aim,float range,b2tp_preview_t
     if(!b2w_host.teleport_enabled || !b2w_host.teleport_enabled() ||
        !b2w_game_packet(aim,ent) || aim->attack || aim->selection || level.intermission_framenum)return false;
     vec3_t corrected;
-    if(!b2wn_clip(ent,aim->pose.origin,corrected) ||
+    if(b2wn_clip(ent,aim->pose.origin,corrected)!=B2W_MUZZLE_CLEAR ||
        b2tp_distance2(corrected,aim->pose.origin)>.0001f)return false;
     b2tp_hull_t h;VectorCopy(ent->s.origin,h.origin);VectorCopy(ent->mins,h.mins);VectorCopy(ent->maxs,h.maxs);
     B2TP_Arc(&aim->pose,&h,range,b2tp_game_trace,b2tp_game_occupants,ent,out);
@@ -120,6 +120,9 @@ void B2W_TeleportMove(edict_t *ent,pmove_t *pm)
     }
     if(accepted){
         for(unsigned i=0;i<3;i++){pm->s.origin[i]=(short)lroundf(origin[i]*8.f);pm->s.velocity[i]=0;}
+        // This relocation is not a landing impact. Retiring its old velocity
+        // prevents P_FallingDamage from replacing the teleport event.
+        VectorClear(ent->client->oldvelocity);
         pm->s.pm_flags&=~(PMF_TIME_WATERJUMP|PMF_TIME_LAND);
         pm->s.pm_flags|=PMF_TIME_TELEPORT|PMF_ON_GROUND;pm->s.pm_time=2;
         pm->groundentity=(edict_t *)ground;pm->numtouch=0;

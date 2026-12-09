@@ -27,7 +27,7 @@ typedef struct {bool valid;float position[3];uint64_t serial;uint32_t generation
 typedef struct {int unused;} b2w_game_api_t;
 typedef struct {struct {float x,y,z,w;}orientation;struct {float x,y,z;}position;} XrPosef;
 static struct {bool frame_open,tracking;unsigned view_count,controller_head_generation,input_generation,controller_head_ms;int64_t display_time;struct{XrPosef pose;}views[2];}xr;
-static struct {bool walking,vertical,combat,walk_ready,walk_release_required,origin_latched,stopped,world_waiting,world_rebinding,recenter_pending,handoff_position_pending,ui_interrupted,headset_waiting,ui_manual_resume582,ui_recovery_ready,ui_resume_request,ui_manual_pause,recenter_crouch_held,kbm_height_reference,audio_pending;unsigned world_epoch,recenter_epoch,ui_good_frames582;float reference_origin[3],reference_yaw;struct{bool dead;}combat_state;struct{bool valid;}history;}b2_client;
+static struct {bool walking,vertical,combat,walk_ready,walk_release_required,origin_latched,stopped,world_waiting,world_rebinding,recenter_pending,handoff_position_pending,ui_interrupted,ui_controller_only,headset_waiting,ui_manual_resume582,ui_recovery_ready,ui_resume_request,ui_manual_pause,recenter_crouch_held,kbm_height_reference,audio_pending;unsigned world_epoch,recenter_epoch,ui_good_frames582;float reference_origin[3],reference_yaw;struct{bool dead;}combat_state;struct{bool valid;}history;}b2_client;
 static struct {bool requested,valid,wait_neutral;int destination;struct{int up;}intent;}b2_controller;
 static struct {struct{bool valid;struct{struct{int pm_type,pm_flags;}pmove;int stats[1];}ps;}frame,oldframe;struct{int upmove;}cmd;float localmove[3];}cl;
 static struct {int state,key_dest;}cls;

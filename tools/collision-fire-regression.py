@@ -29,13 +29,25 @@ PREFIX = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+// This cadence-only fixture has no console or controller witness.
+#define B2W_GAME_TRACING 0
+#define B2W_TRACE_GAME(why,ent,packet) ((void)0)
+static uint64_t b2w_trace_resume_hold;
 static void fail(const char *s,int line){fprintf(stderr,"FAIL line %d: %s\n",line,s);exit(86);}
 #define assert(x) ((x)?(void)0:fail(#x,__LINE__))
 typedef float vec3_t[3];
 typedef struct {int value;} epochs_t;
-typedef struct {epochs_t epochs;} pose_t;
-typedef struct {pose_t pose;uint32_t game_epoch;int weapon;bool attack;} b2w_packet_t;
-typedef struct {int binding;} b2we_owner_t;
+typedef struct {epochs_t epochs;uint64_t serial;uint32_t capture_ms;unsigned hand;} pose_t;
+typedef struct {
+    pose_t pose;uint32_t game_epoch;int weapon;bool attack;
+    uint64_t hold,selection;bool blocked;
+} b2w_packet_t;
+typedef struct {unsigned slot;} model_t;
+typedef struct {int binding;uint32_t handle,number;model_t model;pose_t aim;} b2we_owner_t;
+enum { B2W_AGE_CACHED_HEAD, B2W_AGE_BIND, B2W_AGE_COMMAND, B2W_AGE_TICK };
+typedef struct {uint64_t hold,cached_serial,consumed_serial,refused_serial;
+    uint32_t game_epoch,handle,hand,reason,cached_ms,consumed_ms,refused_ms,refused_head_ms,latest_head_ms;
+    uint32_t sequence,number,ordinal;epochs_t epochs;model_t model;} b2w_gap_t;
 typedef struct {uint64_t cycle;int state;} b2wg_state_t;
 typedef struct {int quantity;} gitem_t;
 typedef struct {
@@ -55,6 +67,7 @@ static edict_t entities[2],*g_edicts=entities;
 static gclient_t player;
 static gitem_t items[12];
 static struct {int framenum;} level;
+static struct {uint32_t epoch;} combat;
 enum {BUTTON_ATTACK=1,WEAPON_READY,WEAPON_ACTIVATING,WEAPON_DROPPING,WEAPON_FIRING,
   B2WG_INTERRUPTED=10,B2WG_HELD,MODELINDEX_PLAYER=255,ANIM_REVERSE=1,ANIM_ATTACK=2,
   PMF_DUCKED=1,FRAME_crpain4=1,FRAME_crpain1=2,FRAME_pain304=3,FRAME_pain301=4,
@@ -65,8 +78,10 @@ enum {BUTTON_ATTACK=1,WEAPON_READY,WEAPON_ACTIVATING,WEAPON_DROPPING,WEAPON_FIRI
   DF_INFINITE_AMMO=1,BASE_FRAMERATE=10,DEFAULT_DEATHMATCH_SHOTGUN_COUNT=12,
   DEFAULT_SHOTGUN_COUNT=12,MOD_SHOTGUN};
 #define B2W_CONTEXT_REQUESTED 1u
-#define B2W_CONTEXT_COMMAND 2u
-#define B2W_CONTEXT_NEW_COMMAND 4u
+#define B2W_CONTEXT_NEW_COMMAND 2u
+#define B2W_CONTEXT_COMMAND 4u
+#define B2W_CONTEXT_SUSPENDED 8u
+#define B2W_CONTEXT_RESUMING 16u
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -75,10 +90,14 @@ static struct {
   epochs_t epochs,armed_epochs;uint32_t game_epoch,armed_game_epoch;
   int slot;bool requested,rearm,armed,ordinary,owned,emitted,cancel,in_think,packet_valid,emission;
   bool recovering;int recovery_frame;
+  uint64_t hold,hold_serial;uint32_t hold_ms,hold_number;
+  b2w_gap_t gap;
+  gclient_t *hold_client;const gitem_t *hold_weapon;
+  bool hold_blocked,hold_continued,keep_hold;
   bool death,death_ready,death_pending;b2w_packet_t packet;
   b2we_owner_t armed_owner,cycle_owner;b2wg_state_t grenade;vec3_t command_angles;
 } b2w_fire;
-static struct {bool display_emission,aim_prepared;int aim;} b2wn_previous;
+static struct {bool display_emission,emitted_tracked,aim_prepared;int aim;} b2wn_previous;
 static struct {bool begun;} b2we_pending;
 static uint64_t b2wg_cycle;
 static unsigned test_context;
@@ -97,7 +116,9 @@ static void noop_write(int i){(void)i;}
 static void noop_multicast(const float *v,int i){(void)v;(void)i;}
 static struct {void (*sound)(edict_t*,int,int,float,float,float);int (*soundindex)(const char*);
   void (*WriteByte)(int);void (*WriteShort)(int);void (*multicast)(const float*,int);
-} gi={noop_sound,noop_index,noop_write,noop_write,noop_multicast};
+  int (*dprintf)(const char*,...);
+} gi={noop_sound,noop_index,noop_write,noop_write,noop_multicast,printf};
+static void b2w_game_trace_count_line(void) {}
 #define VectorCopy(a,b) memcpy((b),(a),sizeof(vec3_t))
 #define VectorSet(v,x,y,z) ((v)[0]=(x),(v)[1]=(y),(v)[2]=(z))
 #define VectorScale(a,n,b) ((b)[0]=(a)[0]*(n),(b)[1]=(a)[1]*(n),(b)[2]=(a)[2]*(n))
@@ -124,6 +145,13 @@ static bool b2w_fire_packet(edict_t *e,b2w_packet_t *out)
 static bool b2we_owner(edict_t *e,const b2w_packet_t *p,b2we_owner_t *out)
 {(void)e;(void)p;*out=test_owner;return test_owner_valid;}
 static bool b2we_binding(const b2we_owner_t *a,const b2we_owner_t *b){return a->binding==b->binding;}
+// This historical cadence case has no physical hold or blocked-command witness.
+// Cross-unit transport and muzzle classification are exercised by the held-fire case.
+static struct {bool (*blocked)(b2w_packet_t*);uint32_t (*milliseconds)(void);
+    bool (*aged_hold)(b2w_gap_t*,bool (*)(const b2w_gap_t*));} b2w_host;
+static edict_t *b2w_live_player(void){return entities+1;}
+static int b2w_fire_slot(edict_t *e){return (int)(e->client->pers.weapon-items);}
+static bool b2w_game_packet(const b2w_packet_t *p,edict_t *e){return test_packet_valid;}
 // External shot sinks are counted rather than invoking the game world.
 static bool B2W_WeaponMuzzle(edict_t *e,float *start,float *forward)
 {(void)e;(void)start;(void)forward;return true;}
@@ -281,9 +309,11 @@ int main(void)
 
 def fixture(fire, weapon, function, old_cancel=None):
     names = ['b2w_fire_local', 'b2w_fire_same_cycle', 'b2w_fire_armed',
-             'b2w_fire_delayed', 'b2w_fire_recovery', 'b2w_fire_cancel',
+             'b2w_fire_delayed', 'b2w_fire_recovery', 'b2w_fire_retire', 'b2w_fire_cancel',
+             'b2w_fire_gap_owner', 'b2w_fire_suspend_hold', 'b2w_fire_gap_wait',
              'b2w_fire_reset', 'b2w_fire_transition', 'B2W_WeaponTracked',
-             'b2w_fire_death', 'B2W_WeaponCommand', 'B2W_WeaponBegin',
+             'b2w_fire_death', 'b2w_fire_hold_matches', 'b2w_fire_obstruct',
+             'b2w_fire_blocked', 'b2w_fire_hold_command', 'B2W_WeaponCommand', 'B2W_WeaponBegin',
              'B2W_WeaponEnd', 'B2W_WeaponStart', 'B2W_WeaponChanged']
     idle = next(line for line in fire.splitlines() if line.startswith('static const int b2w_fire_idle['))
     pieces = [PREFIX, idle]

@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Togorian, to the extent of rights held in project additions.
+// CPU fixture: selected production functions are inserted at named markers.
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stddef.h>
+#include <string.h>
+#include <math.h>
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+#define min(a,b) ((a)<(b)?(a):(b))
+#define max(a,b) ((a)>(b)?(a):(b))
+#define DEG2RAD(a) ((a)*(3.14159265358979323846f/180))
+#define Q_clipf(v,a,b) max((a),min((b),(v)))
+#define Q_rint(v) ((int)floorf((v)+.5f))
+#define assert(x) do { if (!(x)) { fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x);exit(86); } } while(0)
+#define CVAR_ARCHIVE 1
+#define FROM_MENU 1
+typedef struct { char *name; float value; int flags,integer; } cvar_t;
+static cvar_t cvars[24];
+static int num_cvars,writes;
+static char *UI_CopyString(const char *s) { size_t n=strlen(s)+1;char *p=malloc(n);memcpy(p,s,n);return p; }
+static cvar_t *Cvar_Get(const char *name,const char *value,int flags)
+{
+    for (int i=0;i<num_cvars;i++) if (!strcmp(name,cvars[i].name)) {cvars[i].flags|=flags;return &cvars[i];}
+    assert(num_cvars<24);cvar_t *p=&cvars[num_cvars++];
+    p->name=UI_CopyString(name);p->value=strtof(value,NULL);p->integer=(int)p->value;p->flags=flags;return p;
+}
+static void Cvar_SetValue(cvar_t *var,float value,int from) {assert(from==FROM_MENU);var->value=value;var->integer=(int)value;writes++;}
+static void Cvar_SetInteger(cvar_t *var,int value,int from){Cvar_SetValue(var,(float)value,from);}
+static float Cvar_VariableValue(const char *name) {return Cvar_Get(name,"0",0)->value;}
+static int Cvar_VariableInteger(const char *name) {return (int)Cvar_VariableValue(name);}
+/* SETTINGS */
+/* PREVIEW */
+
+typedef float vec3_t[3];
+typedef union { uint32_t u32;unsigned char u8[4]; } color_t;
+typedef struct { unsigned flags;int frame,skinnum;float alpha; color_t rgba;vec3_t origin,oldorigin; } entity_t;
+typedef struct { bool startsolid,allsolid;float fraction;vec3_t endpos;int contents;struct {vec3_t normal;} plane;} trace_t;
+typedef struct {vec3_t origin,forward,right,up;} b2_reticle_aim_t;
+#define RF_TRANSLUCENT 1u
+#define RF_BEAM 2u
+#define B2_RF_WORLD_RETICLE (1u<<27)
+#define B2_RF_TELEPORT_GUIDE (1u<<28)
+#define CONTENTS_WATER 32
+#define MASK_SHOT 1
+static vec3_t vec3_origin;
+#define VectorCopy(a,b) memcpy((b),(a),sizeof(vec3_t))
+#define VectorMA(a,s,b,c) do{for(int n=0;n<3;n++)(c)[n]=(a)[n]+(s)*(b)[n];}while(0)
+#define VectorScale(a,s,c) do{for(int n=0;n<3;n++)(c)[n]=(a)[n]*(s);}while(0)
+#define VectorSubtract(a,b,c) do{for(int n=0;n<3;n++)(c)[n]=(a)[n]-(b)[n];}while(0)
+#define VectorNegate(a,b) do{for(int n=0;n<3;n++)(b)[n]=-(a)[n];}while(0)
+static float VectorLength(const vec3_t p){return sqrtf(p[0]*p[0]+p[1]*p[1]+p[2]*p[2]);}
+static float Distance(const vec3_t a,const vec3_t b){vec3_t d;VectorSubtract(a,b,d);return VectorLength(d);}
+static cvar_t *b2_crosshair_cvars[B2_CH_COUNT],*cvar_pt_beam_width;
+static cvar_t *b2_crosshair_shape_cvar,*b2_crosshair_radius;
+static int trace_mode,trace_calls;
+static bool water_surface;
+static float wall=256;
+static void CL_Trace(trace_t *t,const vec3_t start,const vec3_t mins,const vec3_t maxs,const vec3_t end,int mask)
+{
+    (void)mins;(void)maxs;trace_calls++;memset(t,0,sizeof(*t));
+    t->fraction=1;VectorCopy(end,t->endpos);
+    if(mask==CONTENTS_WATER && !water_surface)return;
+    float distance=mask==CONTENTS_WATER?wall*.5f:wall;
+    if(trace_mode==4 && (fabsf(end[1])>.001f || fabsf(end[2])>.001f)) distance+=100;
+    t->fraction=(distance-start[0])/(end[0]-start[0]);
+    for(int n=0;n<3;n++)t->endpos[n]=start[n]+t->fraction*(end[n]-start[n]);
+    t->plane.normal[0]=-1;t->contents=mask==CONTENTS_WATER?CONTENTS_WATER:0;
+    if(mask!=MASK_SHOT)return;
+    if(trace_mode==1)t->startsolid=true;
+    if(trace_mode==2)t->fraction=NAN;
+    if(trace_mode==3){t->fraction=1;VectorCopy(end,t->endpos);}
+    if(trace_mode==5)t->endpos[1]=INFINITY;
+}
+/* GEOMETRY */
+/* LEGACY_GEOMETRY */
+/* BEAM_GUARD */
+#define MAX_ENTITIES 1024
+static int snapshot_capacity(int base)
+{
+    struct {int entity_capacity;} b2_client;
+    int reticle_needed=b2_crosshair_segment_count(b2_crosshair_shape(b2_crosshair_shape_cvar->value));
+/* CAPACITY */
+    return b2_client.entity_capacity;
+}
+typedef struct {bool should_render,tracking_valid;long long predicted_time_ns;} test_frame_t;
+static bool prepare_capacity(const test_frame_t *frame,int base,int teleport,int capacity)
+{
+    struct {int entity_base,teleport_count,entity_capacity;entity_t *entities;} b2_client={base,teleport,capacity,(entity_t*)1};
+/* PREPARE_CAPACITY */
+    return true;
+}
+
+typedef int menuSound_t;
+enum {QMS_NOTHANDLED=-1,QMS_SILENT,QMS_MOVE,QMS_IN,QMS_BEEP};
+enum {MTYPE_SLIDER=1,MTYPE_ACTION,MTYPE_BITMAP,MTYPE_SPINCONTROL,MTYPE_FIELD,MTYPE_KEYBIND,MTYPE_LIST,UI_CENTER=1,
+    K_END=1001,K_HOME,K_MOUSE1,K_UPARROW,K_DOWNARROW,K_LEFTARROW,K_RIGHTARROW,K_PGUP,K_PGDN,
+    K_KP_UPARROW,K_KP_DOWNARROW,K_KP_LEFTARROW,K_KP_RIGHTARROW,K_KP_PGUP,K_KP_PGDN};
+#define KEY_MENU 1
+#define KEY_CONSOLE 2
+#define CHAR_WIDTH 8
+#define CHAR_HEIGHT 8
+#define RCOLUMN_OFFSET 16
+#define SLIDER_RANGE 10
+#define MENU_SPACING 10
+#define CURSOR_WIDTH 24
+#define GENERIC_SPACING(x) ((x)+MENU_SPACING)
+#define QMF_HIDDEN 16
+#define QMF_GRAYED 2
+#define QMF_HASFOCUS 4
+typedef struct {int x,y,width,height;} vrect_t;
+typedef struct menuFrameWork_s menuFrameWork_t;
+typedef struct menuCommon_s menuCommon_t;
+struct menuCommon_s {
+    int type,uiFlags,x,y,flags,width,height;char *name,*status;menuFrameWork_t *parent;
+    menuSound_t (*activate)(menuCommon_t *),(*change)(menuCommon_t *);
+    struct {cvar_t *cvar;int value;bool equals;} condition;
+};
+typedef struct {menuCommon_t generic;cvar_t *cvar;float minvalue,maxvalue,step,curvalue;char *format;bool modified;} menuSlider_t;
+typedef struct {menuCommon_t generic;cvar_t *cvar;int curvalue,numItems;char **itemnames;} menuSpinControl_t;
+typedef struct {menuCommon_t generic;char *cmd;} menuAction_t;
+struct menuFrameWork_s {
+    char *name,*title;bool (*push)(menuFrameWork_t *);void (*pop)(menuFrameWork_t *),(*free)(menuFrameWork_t *),
+        (*size)(menuFrameWork_t *),(*draw)(menuFrameWork_t *);
+    void *items[32];int nitems,y1,y2,image,entry,banner,plaque,logo,footer;
+    vrect_t banner_rc,plaque_rc,logo_rc,footer_rc;bool transparent,compact,keywait;color_t color;
+};
+static menuFrameWork_t options_menu={.name="options"},stock_menu={.name="crosshair"};
+static menuFrameWork_t *crosshair_menu;
+static int ui_menus;
+static struct {int width,height,mouseCoords[2];menuCommon_t *mouseTracker;menuFrameWork_t *activeMenu;} uis={640,480};
+static void *UI_Mallocz(size_t n){void *p=calloc(1,n);assert(p);return p;}
+#define Z_Free free
+static menuFrameWork_t *UI_FindMenu(const char *name)
+{if(!strcmp(name,"options"))return &options_menu;if(!strcmp(name,"b2_crosshair"))return crosshair_menu;return NULL;}
+static void Menu_AddItem(menuFrameWork_t *m,void *item){assert(m->nitems<32);m->items[m->nitems++]=item;((menuCommon_t*)item)->parent=m;}
+static void List_Append(int *list,int *entry){(void)list;crosshair_menu=(menuFrameWork_t*)((char*)entry - offsetof(menuFrameWork_t,entry));}
+static bool Menu_Push(menuFrameWork_t *m){(void)m;return true;}
+static void Menu_Pop(menuFrameWork_t *m){(void)m;}
+static void Menu_Free(menuFrameWork_t *m){(void)m;}
+static void Menu_SetFocus(menuCommon_t *p){for(int i=0;i<p->parent->nitems;i++)((menuCommon_t*)p->parent->items[i])->flags&=~QMF_HASFOCUS;p->flags|=QMF_HASFOCUS;}
+static void Menu_Size(menuFrameWork_t *m);
+static void Menu_Init(menuFrameWork_t *m){m->size(m);}
+static bool B2L_Link(const menuCommon_t *p){(void)p;return false;}
+static bool B2G_VideoGap(const menuFrameWork_t *p){(void)p;return false;}
+static bool B2G_ReadoutGap466(const menuFrameWork_t *p,int i){(void)p;(void)i;return false;}
+static bool B2VR_Credits(const menuFrameWork_t *p){(void)p;return false;}
+static void R_GetPicSize(int *w,int *h,int image){(void)w;(void)h;(void)image;assert(false);}
+static void Menu_Draw(menuFrameWork_t *m){(void)m;}
+static menuSound_t B2VR_Action(menuCommon_t *item){(void)item;return QMS_SILENT;}
+static menuSound_t B2VR_Changed(menuCommon_t *item){(void)item;return QMS_NOTHANDLED;}
+static bool B2VR_Menu(const menuFrameWork_t *m){return m && m->name && !strcmp(m->name,"b2_vr");}
+static bool B2VR_SnapSlider(const menuSlider_t *s){(void)s;return false;}
+static bool B2G_BloomSlider316(const menuSlider_t *s){(void)s;return false;}
+static void B2G_BloomLive312(menuSlider_t *s){(void)s;}
+static float b2_snap_value256(float x){return x;}
+static int b2_snap_index256(float x){return (int)x;}
+static const float b2_snap_stops256[5]={0,1,2,3,4};
+static float Q_circ_clipf(float x,float a,float b){return x<a?b:x>b?a:x;}
+static float B2VR_SliderPosition(const menuSlider_t *s){return (s->curvalue-s->minvalue)/(s->maxvalue-s->minvalue);}
+static bool UI_CursorInRect(const vrect_t *r){return uis.mouseCoords[0]>=r->x&&uis.mouseCoords[0]<r->x+r->width&&uis.mouseCoords[1]>=r->y&&uis.mouseCoords[1]<r->y+r->height;}
+static struct {int x,y,w,h;uint32_t colour;} rectangles[1024];
+static int rectangle_count,near_labels,far_labels;
+#define MakeColor(r,g,b,a) ((uint32_t)(r)|((uint32_t)(g)<<8)|((uint32_t)(b)<<16)|((uint32_t)(a)<<24))
+static void R_DrawFill32(int x,int y,int w,int h,uint32_t colour)
+{assert(rectangle_count<1024);int i=rectangle_count++;rectangles[i].x=x;rectangles[i].y=y;rectangles[i].w=w;rectangles[i].h=h;rectangles[i].colour=colour;}
+static void UI_DrawString(int x,int y,int flags,const char *s)
+{(void)x;(void)y;(void)flags;if(!strcmp(s,"Near"))near_labels++;if(!strcmp(s,"Far"))far_labels++;}
+/* MENU_HELPERS */
+/* MENU_SIZE */
+/* CROSSHAIR_MENU */
+/* LEGACY_PREVIEW */
+static menuSound_t Slider_DoSlide(menuSlider_t *s,int dir);
+static menuSound_t Menu_Keydown(menuFrameWork_t *menu,int key);
+static int keys[2048],key_dest=KEY_MENU;
+static int Key_GetDest(void){return key_dest;}
+static int Key_IsDown(int key){return keys[key];}
+static void UI_StartSound(menuSound_t sound){(void)sound;}
+#define UI_IsItemSelectable(item) (!((item)->flags&(QMF_HIDDEN|QMF_GRAYED)))
+static menuCommon_t *Menu_ItemAtCursor(menuFrameWork_t *menu)
+{for(int i=0;i<menu->nitems;i++)if(((menuCommon_t*)menu->items[i])->flags&QMF_HASFOCUS)return menu->items[i];return NULL;}
+/* REPEAT */
+static void B2UI_ScrollTick304(uint32_t now){(void)now;}
+/* REPEAT_STEPS */
+/* SLIDERS */
+static menuSound_t Menu_Keydown(menuFrameWork_t *menu,int key)
+{
+    menuCommon_t *item=Menu_ItemAtCursor(menu);key=B2VR_DirectionKey304(key);
+    if(!item || item->type!=MTYPE_SLIDER)return QMS_NOTHANDLED;
+    if(key==K_LEFTARROW || key==K_RIGHTARROW)return Slider_DoSlide((menuSlider_t*)item,key==K_RIGHTARROW?1:-1);
+    return QMS_NOTHANDLED;
+}
+static menuFrameWork_t *route_menu(menuFrameWork_t *menu)
+{
+/* ROUTE */
+    return menu;
+}
+
+static void defaults(void)
+{
+    for(unsigned i=0;i<B2_CH_COUNT;i++)
+        b2_crosshair_cvars[i]=Cvar_Get(b2_crosshair_fields[i].name,b2_crosshair_fields[i].initial,CVAR_ARCHIVE);
+    for(unsigned i=0;i<B2_CH_COUNT;i++)b2_crosshair_cvars[i]->value=b2_crosshair_fields[i].fallback;
+    cvar_pt_beam_width=Cvar_Get("pt_beam_width","1",0);
+    cvar_pt_beam_width->value=1;water_surface=false;trace_mode=0;
+    Cvar_Get("pt_beam_softness","1",0)->value=1;
+    b2_crosshair_shape_cvar=Cvar_Get("b2_crosshair_shape","0",CVAR_ARCHIVE);
+    b2_crosshair_shape_cvar->value=0;b2_crosshair_shape_cvar->integer=0;
+    b2_crosshair_radius=Cvar_Get("b2_crosshair_radius","100",CVAR_ARCHIVE);b2_crosshair_radius->value=100;
+}
+static void dump_preview(const char *filename)
+{
+    FILE *out=fopen(filename,"w");assert(out);
+    fprintf(out,"{\"width\":%d,\"height\":%d,\"menuTop\":%d,\"menuBottom\":%d,\"sliders\":[",uis.width,uis.height,crosshair_menu->y1,crosshair_menu->y2);
+    for(int i=0;i<crosshair_menu->nitems;i++) {
+        menuCommon_t *item=crosshair_menu->items[i];
+        fprintf(out,"%s{\"label\":\"%s\",\"x\":%d,\"y\":%d}",i?",":"",item->name,item->x,item->y);
+    }
+    fprintf(out,"],\"rectangles\":[");
+    for(int i=0;i<rectangle_count;i++)fprintf(out,"%s{\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,\"colour\":%u}",i?",":"",rectangles[i].x,rectangles[i].y,rectangles[i].w,rectangles[i].h,rectangles[i].colour);
+    fprintf(out,"]}\n");fclose(out);
+}
+static void geometry_tests(void)
+{
+    b2_reticle_aim_t aim={.forward={1,0,0},.right={0,1,0},.up={0,0,1}};
+    const float distances[]={4,16,63,128,256,512,4096};
+    const float scales[]={.1f,.5f,1,2,4};entity_t now[B2_CROSSHAIR_MAX_SEGMENTS],old[B2_CROSSHAIR_MAX_SEGMENTS];
+    defaults();
+    for(unsigned d=0;d<sizeof(distances)/sizeof(*distances);d++)
+        for(unsigned s=0;s<sizeof(scales)/sizeof(*scales);s++) {
+            wall=distances[d];trace_calls=0;
+            int n=b2_reticle_geometry(&aim,scales[s],now);assert(n==12&&trace_calls==50);
+            int o=legacy_geometry(&aim,scales[s],old);assert(o==n);
+            assert(!memcmp(now,old,(size_t)n*sizeof(*now)));
+            for(int i=0;i<n;i++)assert(b2_reticle_beam_valid(&now[i]));
+        }
+    wall=512;assert(b2_reticle_geometry(&aim,1,old)==12);
+    b2_crosshair_cvars[B2_CH_THICKNESS]->value=300;
+    assert(b2_reticle_geometry(&aim,1,now)==12);
+    assert(now[0].frame==9 && now[0].alpha==old[0].alpha);
+    assert(b2_reticle_beam_valid(&now[0]));
+    defaults();b2_crosshair_cvars[B2_CH_LENGTH]->value=300;
+    assert(b2_reticle_geometry(&aim,1,now)==12);
+    assert(now[0].origin[1]==old[0].origin[1]);
+    assert(now[2].oldorigin[1]>old[2].oldorigin[1]);
+    defaults();b2_crosshair_cvars[B2_CH_GAP]->value=200;
+    assert(b2_reticle_geometry(&aim,1,now)==12);
+    assert(now[0].origin[1]>old[0].origin[1]);
+    defaults();b2_crosshair_cvars[B2_CH_GAP]->value=0;
+    assert(b2_reticle_geometry(&aim,1,now)==12 && now[0].origin[1]==0);
+    defaults();b2_crosshair_cvars[B2_CH_RED]->value=17;
+    b2_crosshair_cvars[B2_CH_GREEN]->value=90;b2_crosshair_cvars[B2_CH_BLUE]->value=201;
+    assert(b2_reticle_geometry(&aim,1,now)==12);
+    for(int i=0;i<12;i++)assert(now[i].rgba.u8[0]==17&&now[i].rgba.u8[1]==90&&now[i].rgba.u8[2]==201&&now[i].rgba.u8[3]==255);
+    b2_crosshair_cvars[B2_CH_RED]->value=NAN;b2_crosshair_cvars[B2_CH_GREEN]->value=-200;b2_crosshair_cvars[B2_CH_BLUE]->value=1e20f;
+    b2_crosshair_cvars[B2_CH_THICKNESS]->value=INFINITY;b2_crosshair_cvars[B2_CH_LENGTH]->value=NAN;
+    assert(b2_reticle_geometry(&aim,1,now)==12&&now[0].frame==3);
+    assert(now[0].rgba.u8[0]==255&&now[0].rgba.u8[1]==0&&now[0].rgba.u8[2]==255);
+    defaults();for(trace_mode=1;trace_mode<=5;trace_mode++)assert(b2_reticle_geometry(&aim,1,now)==0);
+    trace_mode=0;assert(!b2_reticle_geometry(NULL,1,now));assert(!b2_reticle_geometry(&aim,NAN,now));
+    aim.origin[0]=NAN;assert(!b2_reticle_geometry(&aim,1,now));aim.origin[0]=0;
+    water_surface=true;assert(b2_reticle_geometry(&aim,1,now)==12);
+    for(int i=0;i<12;i++)assert(fabsf(now[i].origin[0]-(wall*.5f-.35f))<.0001f);
+    defaults();assert(b2_reticle_geometry(&aim,1,now)==12);
+    entity_t beam=now[0];beam.frame=10;assert(!b2_reticle_beam_valid(&beam));
+    beam=now[0];beam.flags|=B2_RF_TELEPORT_GUIDE;beam.frame=5;assert(b2_reticle_beam_valid(&beam));
+    beam.frame=6;assert(!b2_reticle_beam_valid(&beam));beam=now[0];beam.alpha=NAN;assert(!b2_reticle_beam_valid(&beam));
+    beam=now[0];beam.origin[2]=INFINITY;assert(!b2_reticle_beam_valid(&beam));
+    beam=now[0];VectorCopy(beam.origin,beam.oldorigin);assert(!b2_reticle_beam_valid(&beam));
+    puts("geometry PASS: defaults, independent far controls, RGB, malformed values, solid/missing/water projection, renderer limits");
+}
+static void menu_tests(void)
+{
+    defaults();UI_B2CHInit();assert(crosshair_menu&&crosshair_menu->nitems==9);
+    for(unsigned i=0;i<B2_CH_COUNT;i++) {
+        menuSlider_t *s=crosshair_menu->items[i+1];assert(s->cvar==b2_crosshair_cvars[i]);
+        assert(s->cvar->flags&CVAR_ARCHIVE);Slider_Push(s);
+        assert(s->curvalue==b2_crosshair_fields[i].fallback);
+        Slider_Key(s,K_HOME);assert(s->cvar->value==s->minvalue);
+        Slider_DoSlide(s,1);assert(s->cvar->value==s->minvalue+s->step);
+        Slider_Key(s,K_END);assert(s->cvar->value==s->maxvalue);
+        Slider_DoSlide(s,1);assert(s->cvar->value==s->maxvalue);
+        uis.mouseCoords[0]=s->generic.x+RCOLUMN_OFFSET;
+        uis.mouseCoords[1]=s->generic.y;
+        Slider_Key(s,K_MOUSE1);assert(s->cvar->value==s->maxvalue-s->step);
+        uis.mouseCoords[0]=s->generic.x+RCOLUMN_OFFSET+(SLIDER_RANGE+2)*CHAR_WIDTH-1;
+        Slider_Key(s,K_MOUSE1);assert(s->cvar->value==s->maxvalue);
+        uis.mouseTracker=&s->generic;uis.mouseCoords[0]=RCOLUMN_OFFSET+CHAR_WIDTH;
+        Slider_MouseMove(s);assert(s->cvar->value==s->minvalue);
+        uis.mouseCoords[0]+=SLIDER_RANGE*CHAR_WIDTH;Slider_MouseMove(s);assert(s->cvar->value==s->maxvalue);
+        Slider_Pop(s);assert(s->cvar->value==s->maxvalue);
+        // Archived startup values survive menu creation/reopening.
+        s->cvar->value=s->minvalue+s->step;Slider_Push(s);assert(s->curvalue==s->minvalue+s->step);
+        s->cvar->value=NAN;Slider_Push(s);assert(s->curvalue==b2_crosshair_fields[i].fallback);
+    }
+    B2CH_Reset(crosshair_menu->items[7]);
+    for(unsigned i=0;i<B2_CH_COUNT;i++)assert(b2_crosshair_cvars[i]->value==b2_crosshair_fields[i].fallback);
+    menuFrameWork_t ordinary={.name="screen"};menuSlider_t flat={.generic={.parent=&ordinary},.cvar=Cvar_Get("ordinary","5",CVAR_ARCHIVE),.minvalue=0,.maxvalue=10,.step=1};
+    Slider_Push(&flat);int count=writes;Slider_DoSlide(&flat,1);assert(writes==count&&flat.cvar->value==5);
+    Slider_Pop(&flat);assert(flat.cvar->value==6);
+    Cvar_Get("b2_openxr","0",0)->value=0;assert(route_menu(&stock_menu)==&stock_menu);
+    Cvar_Get("b2_openxr","0",0)->value=1;assert(route_menu(&stock_menu)==crosshair_menu);
+    assert(route_menu(&ordinary)==&ordinary&&route_menu(NULL)==NULL);
+    menuSpinControl_t *shape=crosshair_menu->items[0];
+    menuSlider_t *length=crosshair_menu->items[B2_CH_LENGTH+1],*gap=crosshair_menu->items[B2_CH_GAP+1];
+    assert(shape->cvar->flags&CVAR_ARCHIVE);SpinControl_Push(shape);
+    length->curvalue=200;B2CH_Live(length);gap->curvalue=150;B2CH_Live(gap);
+    uis.mouseTracker=&gap->generic;gap->generic.flags|=QMF_HASFOCUS;
+    SpinControl_DoSlide(shape,1);
+    assert(shape->curvalue==B2_CH_CIRCLE&&b2_crosshair_shape_cvar->value==B2_CH_CIRCLE);
+    assert(length->cvar==b2_crosshair_radius&&!strcmp(length->generic.name,"Circle radius"));
+    assert((gap->generic.flags&QMF_GRAYED)&&!uis.mouseTracker&&!(gap->generic.flags&QMF_HASFOCUS));
+    length->curvalue=275;B2CH_Live(length);
+    Slider_Key(gap,K_HOME);assert(b2_crosshair_cvars[B2_CH_GAP]->value==150&&gap->curvalue==150);
+    SpinControl_DoEnter(shape);
+    assert(shape->curvalue==B2_CH_CROSS&&length->cvar==b2_crosshair_cvars[B2_CH_LENGTH]);
+    assert(length->curvalue==200&&b2_crosshair_radius->value==275&&!(gap->generic.flags&QMF_GRAYED));
+    SpinControl_DoSlide(shape,1);assert(length->curvalue==275);
+    SpinControl_Pop(shape);assert(b2_crosshair_shape_cvar->value==1);
+    // An externally loaded/changed shape keeps its spinner and row binding aligned.
+    b2_crosshair_shape_cvar->value=0;B2CH_Dependencies(crosshair_menu);
+    assert(shape->curvalue==0&&length->curvalue==200);
+    b2_crosshair_shape_cvar->value=NAN;B2CH_Push(crosshair_menu);assert(shape->curvalue==0);
+    B2CH_Reset(crosshair_menu->items[7]);assert(b2_crosshair_radius->value==100&&shape->curvalue==0);
+    B2CH_Size(crosshair_menu);assert(crosshair_menu->y2-crosshair_menu->y1==120+B2CH_PREVIEW_HEIGHT);
+    cvar_t *scale=Cvar_Get("b2_world_reticle_scale","1",0);scale->value=1;
+    rectangle_count=near_labels=far_labels=0;B2CH_Draw(crosshair_menu);
+    assert(rectangle_count>4&&rectangle_count<=1024&&near_labels==1&&far_labels==1);
+    dump_preview("preview-default.json");
+    unsigned builds=b2_crosshair_preview.rebuilds;scale->value=2;rectangle_count=0;B2CH_Draw(crosshair_menu);
+    assert(b2_crosshair_preview.rebuilds==builds+1);
+    menuSlider_t *red=crosshair_menu->items[B2_CH_RED+1];red->curvalue=17;B2CH_Live(red);
+    builds=b2_crosshair_preview.rebuilds;
+    rectangle_count=0;B2CH_Draw(crosshair_menu);assert((rectangles[4].colour&255)==17&&b2_crosshair_preview.rebuilds==builds);
+    for(unsigned i=0;i<B2_CH_RED;i++)((menuSlider_t*)crosshair_menu->items[i+1])->curvalue=b2_crosshair_fields[i].maximum;
+    scale->value=4;rectangle_count=0;B2CH_Draw(crosshair_menu);
+    dump_preview("preview-maximum.json");
+    for(int k=4;k<rectangle_count;k++) {
+        int b=2*b2_crosshair_preview.spans[k-4].panel;
+        assert(rectangles[k].x>=rectangles[b].x&&rectangles[k].x+rectangles[k].w<=rectangles[b].x+106);
+        assert(rectangles[k].y>=rectangles[b].y&&rectangles[k].y+rectangles[k].h<=rectangles[b].y+88);
+    }
+    B2CH_Reset(crosshair_menu->items[7]);SpinControl_DoSlide(shape,1);
+    scale->value=1;rectangle_count=0;B2CH_Draw(crosshair_menu);dump_preview("preview-circle.json");
+    uis.width=320;uis.height=240;B2CH_Size(crosshair_menu);
+    rectangle_count=0;B2CH_Draw(crosshair_menu);dump_preview("preview-smallest.json");
+    assert(crosshair_menu->y1>=0&&crosshair_menu->y2<=uis.height);
+    int caption_bottom=crosshair_menu->y1+2*MENU_SPACING+91+CHAR_HEIGHT;
+    assert(caption_bottom<((menuCommon_t*)crosshair_menu->items[0])->y);
+    puts("menu PASS: live shape/slider routes, independent radius/length, disabled spread, reset, archive, flat route, preview cache/layout/bounds");
+}
+
+static void circle_tests(void)
+{
+    defaults();wall=512;b2_crosshair_shape_cvar->value=B2_CH_CIRCLE;
+    b2_reticle_aim_t aim={.forward={1,0,0},.right={0,1,0},.up={0,0,1}};
+    struct {entity_t beams[24];uint64_t guard;} output;output.guard=0x123456789abcdef0ULL;
+    assert(b2_reticle_geometry(&aim,1,output.beams)==24);
+    assert(output.guard==0x123456789abcdef0ULL);
+    float values[B2_CH_COUNT];for(int i=0;i<B2_CH_COUNT;i++)values[i]=b2_crosshair_cvars[i]->value;
+    b2_crosshair_layout_t mark;b2_crosshair_segment_t segments[24];
+    assert(b2_crosshair_layout(512,1,values,&mark));
+    assert(b2_crosshair_segments(&mark,B2_CH_CIRCLE,100,segments)==24);
+    assert(segments[23].x1==segments[0].x0&&segments[23].y1==segments[0].y0);
+    for(int i=0;i<24;i++) {
+        assert(fabsf(hypotf(segments[i].x0,segments[i].y0)-3.6f)<.00001f);
+        assert(b2_reticle_beam_valid(&output.beams[i]));
+        float expected[3];
+        assert(b2_reticle_project_xy(&aim,(vec3_t){512,0,0},segments[i].x0,segments[i].y0,14.4f,expected));
+        assert(!memcmp(expected,output.beams[i].origin,sizeof(expected)));
+    }
+    b2_crosshair_cvars[B2_CH_LENGTH]->value=300;b2_crosshair_cvars[B2_CH_GAP]->value=0;
+    entity_t unchanged[24];assert(b2_reticle_geometry(&aim,1,unchanged)==24);
+    assert(!memcmp(unchanged,output.beams,sizeof(unchanged)));
+    b2_crosshair_radius->value=300;assert(b2_reticle_geometry(&aim,1,output.beams)==24);
+    assert(hypotf(output.beams[0].origin[1],output.beams[0].origin[2])>10);
+    for(trace_mode=1;trace_mode<=5;trace_mode++)assert(!b2_reticle_geometry(&aim,1,output.beams));
+    trace_mode=0;water_surface=true;assert(b2_reticle_geometry(&aim,1,output.beams)==24);
+    for(int i=0;i<24;i++)assert(fabsf(output.beams[i].origin[0]-(wall*.5f-.35f))<.0001f);
+    test_frame_t frame={true,true,1};
+    for(int shape=0;shape<2;shape++) {
+        b2_crosshair_shape_cvar->value=(float)shape;
+        int need=b2_crosshair_segment_count(shape);
+        int bases[]={MAX_ENTITIES-24,MAX_ENTITIES-23,MAX_ENTITIES-12,MAX_ENTITIES-11,MAX_ENTITIES};
+        for(unsigned i=0;i<sizeof(bases)/sizeof(*bases);i++) {
+            int base=bases[i],capacity=snapshot_capacity(base);
+            assert(capacity>=base&&capacity<=MAX_ENTITIES);
+            assert(prepare_capacity(&frame,base,0,capacity)==(base<=MAX_ENTITIES-need));
+        }
+    }
+    // A selected-shape change cannot write through the previous shorter allocation.
+    b2_crosshair_shape_cvar->value=B2_CH_CROSS;assert(prepare_capacity(&frame,1000,0,1012));
+    b2_crosshair_shape_cvar->value=B2_CH_CIRCLE;assert(!prepare_capacity(&frame,1000,0,1012));
+    assert(prepare_capacity(&frame,1000,0,1024));frame.tracking_valid=false;
+    assert(!prepare_capacity(&frame,1000,0,1024));frame.tracking_valid=true;frame.should_render=false;
+    assert(!prepare_capacity(&frame,1000,0,1024));frame.should_render=true;frame.predicted_time_ns=0;
+    assert(!prepare_capacity(&frame,1000,0,1024));assert(!prepare_capacity(NULL,1000,0,1024));
+    puts("circle PASS: ring closure/centre, shared world endpoints, independent radius, water/occlusion, capacity/shape-change and tracking gates");
+}
+
+static void preview_tests(void)
+{
+    float values[B2_CH_COUNT]={100,100,100,255,255,255};
+    b2_crosshair_segment_t segment={-1,0,1,0};
+    float centre=b2_crosshair_capsule_coverage(0,0,&segment,1.5f,.95f,1);
+    assert(fabsf(centre-.95f*1.85f/3.f)<.000001f);
+    assert(b2_crosshair_capsule_coverage(1.75f,0,&segment,1.5f,.95f,1)>0);
+    assert(!b2_crosshair_capsule_coverage(2.6f,0,&segment,1.5f,.95f,1));
+    assert(b2_crosshair_capsule_coverage(0,1,&segment,1.5f,.95f,4)<b2_crosshair_capsule_coverage(0,1,&segment,1.5f,.95f,1));
+    b2_crosshair_preview_t cache={0};
+    b2_crosshair_preview_update(&cache,values,B2_CH_CROSS,100,1,1,1);
+    assert(cache.count&&cache.count+4<=1024);
+    unsigned edge=cache.pixels[0][43][64];
+#ifdef OLD_RECTANGLE_PREVIEW
+    rectangle_count=0;legacy_preview_mark(53,44,256,1,values);edge=0;
+    for(int i=0;i<rectangle_count;i++)if(64>=rectangles[i].x&&64<rectangles[i].x+rectangles[i].w&&43>=rectangles[i].y&&43<rectangles[i].y+rectangles[i].h)edge=255;
+#endif
+    assert(edge>0&&edge<255); // Rounded soft ends extend past the old opaque rectangles.
+    assert(!cache.pixels[0][49][59]);
+    unsigned builds=cache.rebuilds;b2_crosshair_preview_update(&cache,values,B2_CH_CROSS,100,1,1,1);assert(cache.rebuilds==builds);
+    values[B2_CH_RED]=17;b2_crosshair_preview_update(&cache,values,B2_CH_CROSS,100,1,1,1);assert(cache.rebuilds==builds);
+    for(unsigned field=0;field<B2_CH_RED;field++) {
+        values[field]+=25;builds=cache.rebuilds;
+        b2_crosshair_preview_update(&cache,values,B2_CH_CROSS,100,1,1,1);assert(cache.rebuilds==builds+1);
+        values[field]-=25;
+        b2_crosshair_preview_update(&cache,values,B2_CH_CROSS,100,1,1,1);assert(cache.rebuilds==builds+2);
+    }
+    // Change each non-RGB key separately: shape, radius, scale, width, softness.
+    const float keys[][5]={{1,100,1,1,1},{0,125,1,1,1},{0,100,2,1,1},{0,100,1,2,1},{0,100,1,1,2}};
+    for(unsigned key=0;key<sizeof(keys)/sizeof(*keys);key++) {
+        builds=cache.rebuilds;
+        b2_crosshair_preview_update(&cache,values,(int)keys[key][0],keys[key][1],keys[key][2],keys[key][3],keys[key][4]);
+        assert(cache.rebuilds==builds+1);
+        b2_crosshair_preview_update(&cache,values,B2_CH_CROSS,100,1,1,1);assert(cache.rebuilds==builds+2);
+    }
+    b2_crosshair_preview_update(&cache,values,B2_CH_CIRCLE,100,1,1,1);
+    assert(cache.pixels[0][49][59]>0&&!cache.pixels[0][43][52]);
+    unsigned max_runs=0;
+    const float widths[]={.001f,1,64,43669},softness[]={-100,0,1,64,1e30f};
+    for(int shape=0;shape<2;shape++)for(int extent=0;extent<2;extent++)
+        for(unsigned w=0;w<sizeof(widths)/sizeof(*widths);w++)for(unsigned s=0;s<sizeof(softness)/sizeof(*softness);s++) {
+            for(unsigned f=0;f<B2_CH_RED;f++) values[f]=extent?b2_crosshair_fields[f].maximum:b2_crosshair_fields[f].minimum;
+            b2_crosshair_preview_update(&cache,values,shape,extent?300.f:25.f,extent?4.f:.1f,widths[w],softness[s]);
+            assert(cache.count+4<=1024);max_runs=max(max_runs,cache.count);
+            for(unsigned i=0;i<cache.count;i++) {
+                const b2_crosshair_span_t *p=&cache.spans[i];
+                assert(p->panel<2&&p->x+p->width<=106&&p->y<88&&p->width&&p->alpha);
+            }
+        }
+    b2_crosshair_preview_update(&cache,values,1,100,1,NAN,1);assert(!cache.count);
+    b2_crosshair_preview_update(&cache,values,1,100,1,1,NAN);assert(!cache.count);
+    b2_crosshair_preview_update(&cache,values,1,100,NAN,1,1);assert(!cache.count);
+    b2_crosshair_preview_update(&cache,values,1,100,1,1e30f,1);assert(!cache.count);
+    printf("preview PASS: rounded shader coverage, ring vs Cross, cache/RGB reuse, extrema/nonfinite, max mark runs %u\n",max_runs);
+}
+static void rgb_repeat_tests(void)
+{
+    defaults();B2CH_Reset(crosshair_menu->items[7]);uis.activeMenu=crosshair_menu;
+    menuSlider_t *red=crosshair_menu->items[B2_CH_RED+1];Menu_SetFocus(&red->generic);
+    red->curvalue=0;B2CH_Live(red);UI_B2VRRepeatCancel();
+    assert(UI_B2VRRepeatController(1,true,100));assert(red->curvalue==1);
+    unsigned finished=0;
+    const unsigned stages[]={500,660,820,980,1100,1500,1900};
+    const unsigned expected[]={3,5,9,13,21,69,157};
+    unsigned observed[sizeof(stages)/sizeof(*stages)]={0};
+    for(unsigned time=120;time<=3100;time+=20) {
+        UI_B2VRRepeatController(1,false,time);
+        for(unsigned stage=0;stage<sizeof(stages)/sizeof(*stages);stage++)
+            if(time==stages[stage])observed[stage]=(unsigned)red->curvalue;
+        if(red->curvalue==255){finished=time-100;break;}
+    }
+    assert(finished>=2000&&finished<=2300);printf("RGB controller 0->255: %u ms\n",finished);
+    assert(!memcmp(observed,expected,sizeof(expected)));
+    UI_B2VRRepeatController(0,false,4000);assert(!b2vr_repeat.owner);
+    UI_B2VRRepeatController(-1,true,4100);assert(red->curvalue==254);
+    UI_B2VRRepeatController(0,false,4200);
+    keys[K_LEFTARROW]=1;assert(UI_B2VRRepeatKey(K_LEFTARROW,true,5000));assert(red->curvalue==253);
+    finished=0;
+    for(unsigned time=5020;time<=8000;time+=20) {
+        UI_B2VRRepeatTick(time,true);
+        if(red->curvalue==0){finished=time-5000;break;}
+    }
+    assert(finished>=2000&&finished<=2300);printf("RGB keyboard 253->0: %u ms\n",finished);
+    keys[K_LEFTARROW]=0;UI_B2VRRepeatKey(K_LEFTARROW,false,8100);assert(!b2vr_repeat.owner);
+    // Direction and fresh taps restart at a single unit, including key aliases.
+    keys['l']=1;UI_B2VRRepeatKey('l',true,8200);assert(red->curvalue==1);
+    keys['l']=0;UI_B2VRRepeatKey('l',false,8250);
+    UI_B2VRRepeatController(1,true,8300);assert(red->curvalue==2);
+    UI_B2VRRepeatController(1,false,9300);assert(red->curvalue==10);
+    UI_B2VRRepeatController(-1,true,9350);assert(red->curvalue==9);
+    // Row ownership does not carry acceleration to another colour.
+    menuSlider_t *green=crosshair_menu->items[B2_CH_GREEN+1];green->curvalue=100;B2CH_Live(green);Menu_SetFocus(&green->generic);
+    UI_B2VRRepeatController(-1,false,9500);assert(!b2vr_repeat.owner&&green->curvalue==100);
+    UI_B2VRRepeatController(-1,true,9600);assert(green->curvalue==99);
+    UI_B2VRRepeatTick(10000,false);assert(!b2vr_repeat.owner);
+    UI_B2VRRepeatController(-1,true,10100);assert(green->curvalue==98);
+    // Menu transitions use the existing public cancellation entry point.
+    UI_B2VRRepeatCancel();uis.activeMenu=NULL;assert(!UI_B2VRRepeatController(-1,false,11000));
+    uis.activeMenu=crosshair_menu;UI_B2VRRepeatController(-1,true,11100);assert(green->curvalue==97);
+    UI_B2VRRepeatCancel();
+    // Unrelated shape sliders retain their25-unit step even after a held second.
+    menuSlider_t *thickness=crosshair_menu->items[B2_CH_THICKNESS+1];thickness->curvalue=50;B2CH_Live(thickness);Menu_SetFocus(&thickness->generic);
+    UI_B2VRRepeatController(1,true,12000);assert(thickness->curvalue==75);
+    UI_B2VRRepeatController(1,false,13000);assert(thickness->curvalue==100);
+    UI_B2VRRepeatCancel();uis.activeMenu=NULL;
+    puts("RGB repeat PASS: actual scheduler, gentle 2/4/8/16/24 stages, precision taps, controller/keyboard holds, release/direction/row/focus/menu resets, other controls unchanged");
+}
+int main(void){geometry_tests();circle_tests();preview_tests();menu_tests();rgb_repeat_tests();puts("PASS");return 0;}

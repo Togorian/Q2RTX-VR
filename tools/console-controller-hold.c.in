@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Togorian, to the extent of rights held in project additions.
+// Selected functions are inserted by console-controller-hold-regression.py.
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <limits.h>
+#define assert(x) do { if (!(x)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); exit(86); } } while (0)
+#define KEY_GAME 1
+#define KEY_MENU 2
+#define KEY_CONSOLE 4
+#define ACT_ACTIVATED 1
+#define ca_active 1
+#define NA_LOOPBACK 1
+#define MAX_QPATH 64
+#define UIMENU_GAME 1
+#define STAT_PICKUP_ICON 0
+#define STAT_PICKUP_STRING 1
+#define STAT_SELECTED_ITEM 2
+typedef float vec3_t[3];
+typedef struct { int stats[4], position[3], velocity[3], other; } player_state_t;
+typedef struct { int unused; } b2_combat_state_t;
+typedef struct { bool valid; uint32_t generation; } b2rs_head_t;
+typedef struct { int integer; bool modified; const char *string; } cvar_t;
+static cvar_t lifecycle, combat, same_map, advance, locomotion, turning, firing, vertical, target, units, target_fault, walk_fault, running;
+static cvar_t *b2_lifecycle=&lifecycle, *b2_combat=&combat, *b2_same_map_ui=&same_map;
+static cvar_t *b2_advance_world=&advance, *b2_keyboard_locomotion=&locomotion, *b2_turning_mouselook=&turning;
+static cvar_t *b2_blaster_fire=&firing, *b2_jump_crouch=&vertical, *b2_visual_target=&target;
+static cvar_t *b2_units_per_metre=&units, *b2_target_fault=&target_fault, *b2_walk_fault=&walk_fault, *sv_running=&running;
+static struct {
+    bool lifecycle, combat, frozen, walk_ready, stopped, world_waiting, world_rebinding;
+    bool ui_interrupted, ui_controller_only, ui_recovery_ready, ui_resume_request, ui_manual_resume582;
+    bool headset_waiting, recenter_pending, handoff_position_pending, ui_manual_pause, ui_paused;
+    bool advancing, walking, turning, firing, vertical, target, walk_release_required, audio_pending;
+    unsigned world_epoch, ui_good_frames582;
+    uint32_t ui_xr_epoch;
+    struct { bool frame_open, valid; } history;
+    int ui_server_frame, ui_client_time, ui_server_time;
+    player_state_t ui_player;
+    vec3_t ui_player_origin;
+} b2_client;
+static struct { int active, state, key_dest; struct { int type; } serverAddress; struct { bool playback; } demo; } cls;
+static struct { int time, servertime, maxclients; struct { bool valid; player_state_t ps; } frame; char mapname[16]; } cl;
+static bool enabled, focus, interaction, stop_requested, controller_mode, requested, realign, exclusive, map_allowed, pause_state, combat_state, head_valid;
+static uint32_t now_ms, head_ms, input_generation, head_generation, interruption_epoch;
+static int cmd_buffer, map_dispatches, give_queues, stops, input_clears, releases, notices;
+static int server_frame;
+static player_state_t server_player;
+static vec3_t server_origin;
+static char dispatched[128];
+static bool B2_UIEnabled(void) { return enabled; }
+static bool B2_UIPaused(void) { return b2_client.ui_paused; }
+static bool B2_ControllerFocusMode556(void) { return controller_mode; }
+static bool B2_InputFocused556(void) { return focus; }
+static bool B2XR_InteractionReady(void) { return interaction; }
+static bool B2XR_StopRequested(void) { return stop_requested; }
+static bool B2XR_Requested(void) { return requested; }
+static bool B2_RealignActive391(void) { return realign; }
+static uint32_t B2XR_InterruptionEpoch(void) { return interruption_epoch; }
+static uint32_t B2XR_InputGeneration(void) { return input_generation; }
+static bool B2XR_ReadHeadInput(b2rs_head_t *head)
+{
+    *head=(b2rs_head_t){head_valid,head_generation};
+    return head_valid && interaction && (uint32_t)(now_ms-head_ms)<=100;
+}
+static bool b2_exclusive(void) { return exclusive; }
+static bool SV_B2GameMapAllowed(void) { return map_allowed; }
+static bool SV_B2CombatState(const player_state_t *p,b2_combat_state_t *s) { (void)p; (void)s; return combat_state; }
+static bool SV_B2PauseState(int *frame,player_state_t *player,vec3_t origin)
+{
+    *frame=server_frame; *player=server_player; memcpy(origin,server_origin,sizeof(vec3_t)); return pause_state;
+}
+static void b2_stop_at(const char *f,int line) { (void)f; (void)line; stops++; b2_client.stopped=true; }
+static void Com_Printf(const char *fmt,...) { (void)fmt; notices++; }
+static void b2_clear_walk_input(void) { input_clears++; }
+static void CL_B2ReleaseButtons(void) { releases++; }
+static bool b2_ui_validate_hold(void);
+static void b2_ui_apply_pause(void) { assert(b2_ui_validate_hold()); b2_client.ui_paused=true; }
+static void B2B_Invalidate(void) {}
+static void b2_headset_wait_unavailable(void) {}
+static void b2_resume_reset(void) {}
+static void B2H_Reset(void) {}
+static void Cbuf_AddText(int *buffer,const char *command)
+{
+    assert(buffer==&cmd_buffer && !strcmp(command,"give all\n")); give_queues++;
+}
+static void Cmd_ExecuteString(int *buffer,const char *command)
+{
+    assert(buffer==&cmd_buffer && !strncmp(command,"gamemap ",8));
+    assert(strlen(command)<sizeof(dispatched)); strcpy(dispatched,command); map_dispatches++;
+}
+// Unrelated console commands are not exercised; fail if a case reaches them.
+static bool b2_ui_condump(const char *text,size_t n) { (void)text; (void)n; return false; }
+static void b2_controller_handoff_f(void) { assert(false); }
+static void b2_controller_status_f(void) { assert(false); }
+static void b2_newgame_f(void) { assert(false); }
+static void B2_UIResume(void) { assert(false); }
+static void UI_OpenMenu(int menu) { (void)menu; assert(false); }
+static void B2XR_RequestStop(void) { assert(false); }
+
+/* SELECTED_PRODUCTION */
+
+static void reset(void)
+{
+    memset(&b2_client,0,sizeof(b2_client)); memset(&b2_ui_give_owner,0,sizeof(b2_ui_give_owner));
+    memset(&cls,0,sizeof(cls)); memset(&cl,0,sizeof(cl)); memset(&server_player,0,sizeof(server_player)); memset(server_origin,0,sizeof(server_origin));
+    enabled=focus=interaction=controller_mode=requested=exclusive=map_allowed=pause_state=combat_state=head_valid=true;
+    stop_requested=realign=false; now_ms=head_ms=1000; input_generation=head_generation=8; interruption_epoch=11;
+    b2_client.lifecycle=b2_client.combat=b2_client.frozen=b2_client.walk_ready=b2_client.ui_paused=true;
+    b2_client.advancing=b2_client.walking=b2_client.turning=b2_client.firing=b2_client.vertical=b2_client.target=true;
+    b2_client.world_epoch=3; b2_client.ui_xr_epoch=interruption_epoch; b2_client.history.valid=true;
+    cls.state=ca_active; cls.active=ACT_ACTIVATED; cls.key_dest=KEY_CONSOLE; cls.serverAddress.type=NA_LOOPBACK;
+    cl.frame.valid=true; cl.maxclients=1; strcpy(cl.mapname,"base1");
+    server_frame=b2_client.ui_server_frame=23;
+    cl.time=b2_client.ui_client_time=123; cl.servertime=b2_client.ui_server_time=456;
+    lifecycle.integer=combat.integer=same_map.integer=advance.integer=locomotion.integer=turning.integer=firing.integer=vertical.integer=target.integer=running.integer=1;
+    units.modified=false; target_fault.string=walk_fault.string="";
+    map_dispatches=give_queues=stops=input_clears=releases=notices=0; dispatched[0]=0;
+}
+static void controller_hold(void)
+{
+    b2_controller_interrupt(true);
+    assert(b2_client.ui_interrupted && b2_client.ui_controller_only && b2_client.ui_manual_resume582);
+    assert(b2_client.ui_paused && b2_client.walk_release_required && !b2_client.ui_resume_request);
+    // Controlled successful stereo-pair completion, without neutral controllers.
+    b2_client.ui_recovery_ready=true;
+}
+static void commands_refused(void)
+{
+    int maps=map_dispatches,queues=give_queues;
+    assert(B2_UIConsole("gamemap city1")); assert(B2_UIConsole("give all"));
+    assert(map_dispatches==maps && give_queues==queues);
+}
+static void ordinary_pickup(void)
+{
+    server_player.stats[STAT_PICKUP_ICON]=10;
+    server_player.stats[STAT_PICKUP_STRING]=11;
+    server_player.stats[STAT_SELECTED_ITEM]=12;
+}
+int main(void)
+{
+    player_state_t before;
+    reset(); controller_hold();
+    assert(B2_UIConsole("gamemap city1")); assert(B2_UIConsole("give all"));
+    if (PRE_FIX) {
+        assert(!map_dispatches && !give_queues && !B2_UIBeginGiveAll(&before));
+        puts("PRE-FIX: both deliberate console commands refused during controller-only hold");
+    } else {
+        assert(map_dispatches==1 && !strcmp(dispatched,"gamemap city1") && give_queues==1);
+        assert(B2_UIBeginGiveAll(&before)); ordinary_pickup();
+        now_ms+=250; // Slow stock work must not introduce an after-effects age failure.
+        B2_UIEndGiveAll(&before);
+        assert(!stops && !b2_ui_give_owner.active && !memcmp(&server_player,&b2_client.ui_player,sizeof(server_player)));
+        assert(b2_client.ui_interrupted && b2_client.ui_controller_only && b2_client.ui_manual_resume582);
+        assert(b2_client.ui_paused && b2_client.walk_release_required && !b2_client.ui_resume_request);
+        puts("PASS: gamemap and give all allowed; gameplay hold/release requirement unchanged; slow give completion accepted");
+    }
+
+    // Existing ordinary controller and keyboard console behaviour is unchanged.
+    for (int mode=0;mode<2;mode++) {
+        reset(); controller_mode=mode!=0; head_valid=false;
+        assert(B2_UIConsole("gamemap city1") && map_dispatches==1);
+        assert(B2_UIConsole("give all") && give_queues==1 && B2_UIBeginGiveAll(&before));
+        ordinary_pickup(); B2_UIEndGiveAll(&before); assert(!stops);
+    }
+    if (PRE_FIX) return 0;
+
+    // A stronger cause remains sticky, even when the headset later recovers
+    // and a new controller-only event arrives. No reset or resume is fabricated.
+    const char *causes[]={"focus-session-or-reference","window-focus","tracking-unavailable","XR-session-waiting","XR-no-render-or-tracking"};
+    for (unsigned i=0;i<sizeof(causes)/sizeof(causes[0]);i++) {
+        reset(); controller_hold(); b2_interrupt_kind582(causes[i],true);
+        assert(!b2_client.ui_controller_only); b2_client.ui_recovery_ready=true;
+        b2_controller_interrupt(true); b2_client.ui_recovery_ready=true;
+        assert(!b2_client.ui_controller_only); commands_refused();
+        reset(); b2_interrupt_kind582(causes[i],false); b2_client.ui_recovery_ready=true;
+        b2_controller_interrupt(true); b2_client.ui_recovery_ready=true;
+        assert(!b2_client.ui_controller_only); commands_refused();
+    }
+    // A currently invalid headset/session cannot be labelled controller-only.
+    for (int failure=0;failure<6;failure++) {
+        reset();
+        if(failure==0)interaction=false;
+        if(failure==1)focus=false;
+        if(failure==2)interruption_epoch++;
+        if(failure==3)head_ms-=101;
+        if(failure==4)head_generation++;
+        if(failure==5)stop_requested=true;
+        b2_controller_interrupt(true); assert(!b2_client.ui_controller_only);
+        interaction=focus=head_valid=true; stop_requested=false; head_ms=now_ms; head_generation=input_generation;
+        b2_client.ui_xr_epoch=interruption_epoch; b2_client.ui_recovery_ready=true;
+        b2_controller_interrupt(true); b2_client.ui_recovery_ready=true;
+        assert(!b2_client.ui_controller_only); commands_refused();
+    }
+    puts("PASS: stronger prior/current causes remain sticky through controller events");
+
+    // The exception is an active keyboard-console, focused-headset capability.
+    for(int failure=0;failure<23;failure++) {
+        reset(); controller_hold();
+        switch(failure) {
+        case 0: cls.active=0; break;
+        case 1: cls.key_dest=KEY_MENU; break;
+        case 2: interaction=false; break;
+        case 3: stop_requested=true; break;
+        case 4: interruption_epoch++; break;
+        case 5: head_ms-=101; break;
+        case 6: head_generation++; break;
+        case 7: head_valid=false; break;
+        case 8: b2_client.headset_waiting=true; break;
+        case 9: b2_client.recenter_pending=true; break;
+        case 10: b2_client.handoff_position_pending=true; break;
+        case 11: realign=true; break;
+        case 12: b2_client.world_waiting=true; break;
+        case 13: b2_client.world_rebinding=true; break;
+        case 14: b2_client.history.frame_open=true; break;
+        case 15: b2_client.stopped=true; break;
+        case 16: b2_client.ui_recovery_ready=false; break;
+        case 17: controller_mode=false; break;
+        case 18: cls.serverAddress.type=99; break;
+        case 19: cl.maxclients=2; break;
+        case 20: b2_client.lifecycle=false; break;
+        case 21: b2_client.walk_ready=false; break;
+        case 22: b2_client.ui_paused=false; break;
+        }
+        commands_refused(); assert(!B2_UIBeginGiveAll(&before));
+    }
+    // Existing gamemap-only lifecycle/config/provider guards stay in force.
+    for(int failure=0;failure<9;failure++) {
+        reset(); controller_hold();
+        switch(failure) {
+        case 0: map_allowed=false; break;
+        case 1: exclusive=false; break;
+        case 2: units.modified=true; break;
+        case 3: target_fault.string="fault"; break;
+        case 4: b2_client.world_epoch=0; break;
+        case 5: b2_client.world_epoch=UINT_MAX; break;
+        case 6: cls.demo.playback=true; break;
+        case 7: locomotion.integer=0; break;
+        case 8: cl.frame.valid=false; break;
+        }
+        B2_UIConsole("gamemap city1"); assert(!map_dispatches);
+    }
+    puts("PASS: console/headset/epoch/world/save/provider/config gates retained");
+
+    // Admission is rechecked when the buffered command reaches the server.
+    for(int failure=0;failure<5;failure++) {
+        reset(); controller_hold(); B2_UIConsole("give all"); assert(give_queues==1);
+        if(failure==0)focus=false;
+        if(failure==1)b2_client.world_waiting=true;
+        if(failure==2)b2_interrupt_kind582("focus-session-or-reference",true);
+        if(failure==3)head_ms-=101;
+        if(failure==4)interruption_epoch++;
+        assert(!B2_UIBeginGiveAll(&before) && !b2_ui_give_owner.active && !stops);
+    }
+    // Consumed owner plus exact held snapshot guards every completed side effect.
+    for(int failure=0;failure<13;failure++) {
+        reset(); controller_hold(); assert(B2_UIBeginGiveAll(&before)); ordinary_pickup();
+        switch(failure) {
+        case 0: b2_client.world_epoch++; break;
+        case 1: interruption_epoch++; break;
+        case 2: input_generation++; break;
+        case 3: b2_client.ui_controller_only=false; break;
+        case 4: b2_client.ui_interrupted=false; break;
+        case 5: server_player.other++; break;
+        case 6: server_origin[0]++; break;
+        case 7: server_frame++; break;
+        case 8: cl.time++; break;
+        case 9: cl.servertime++; break;
+        case 10: combat_state=false; break;
+        case 11: before.other++; break;
+        case 12: pause_state=false; break;
+        }
+        B2_UIEndGiveAll(&before); assert(stops==1 && !b2_ui_give_owner.active);
+    }
+    reset(); controller_hold(); assert(B2_UIBeginGiveAll(&before)); ordinary_pickup(); B2_UIEndGiveAll(&before);
+    assert(!stops); B2_UIEndGiveAll(&before); assert(stops==1 && !b2_ui_give_owner.active);
+    reset(); controller_hold(); server_player.other++; commands_refused(); assert(stops==1);
+    puts("PASS: late queue changes, unowned side effects and duplicate completion refused");
+
+    const char *invalid[]={"gamemap","gamemap City1","gamemap ../city1","gamemap city1;give all","gamemap city1+base1","gamemap *city1","gamemap city1$start","gamemap \"city1\"","gamemap city1.bsp","gamemap \\city1","gamemap city1 city2"};
+    for(unsigned i=0;i<sizeof(invalid)/sizeof(invalid[0]);i++) {
+        reset(); controller_hold(); B2_UIConsole(invalid[i]); assert(!map_dispatches && !give_queues && !stops);
+    }
+    reset(); controller_hold(); B2_UIConsole("gamemap aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); assert(!map_dispatches);
+    reset(); controller_hold(); B2_UIConsole(" /gamemap city1 \t"); assert(map_dispatches==1 && !strcmp(dispatched,"gamemap city1"));
+    reset(); controller_hold(); B2_UIConsole("give all;quit"); B2_UIConsole("skin male/grunt"); assert(!map_dispatches && !give_queues && !stops);
+    puts("PASS: map grammar, command scope and existing pause snapshots unchanged");
+    return 0;
+}

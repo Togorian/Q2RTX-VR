@@ -74,6 +74,7 @@ typedef struct console_s {
     unsigned    times[CON_TIMES];   // cls.realtime time the line was generated
                                     // for transparent notify lines
     bool    skipNotify;
+    bool    diagnosticNotify;       // quiet diagnostic's partial logical line
 
     qhandle_t   backImage;
     qhandle_t   charsetImage;
@@ -221,6 +222,7 @@ static void Con_Clear_f(void)
 {
     memset(con.text, 0, sizeof(con.text));
     con.display = con.current;
+    con.diagnosticNotify = false;
 }
 
 static void Con_Dump_c(genctx_t *ctx, int argnum)
@@ -529,7 +531,7 @@ void Con_Shutdown(void)
     Prompt_Clear(&con.prompt);
 }
 
-static void Con_CarriageRet(void)
+static void Con_CarriageRet(bool skipNotify)
 {
     consoleLine_t *line = &con.text[con.current & CON_TOTALLINES_MASK];
 
@@ -546,17 +548,16 @@ static void Con_CarriageRet(void)
     memset(line->text + con.x, 0, CON_LINEWIDTH - con.x);
 
     // update time for transparent overlay
-    if (!con.skipNotify)
-        con.times[con.current & CON_TIMES_MASK] = cls.realtime;
+    con.times[con.current & CON_TIMES_MASK] = skipNotify ? 0 : cls.realtime;
 }
 
-static void Con_Linefeed(void)
+static void Con_Linefeed(bool skipNotify)
 {
     if (con.display == con.current)
         con.display++;
     con.current++;
 
-    Con_CarriageRet();
+    Con_CarriageRet(skipNotify);
 
     if (con_scroll->integer & 2) {
         con.display = con.current;
@@ -592,6 +593,14 @@ All console printing must go through this in order to be displayed on screen
 If no console is visible, the text will appear at the top of the game window
 ================
 */
+static bool Con_QuietDiagnostic(const char *txt)
+{
+    while (*txt == '\r' || *txt == '\n') txt++;
+    return !strncmp(txt, "B2_CONTROLLER_LOSS ", sizeof("B2_CONTROLLER_LOSS ") - 1) ||
+        !strncmp(txt, "B2_INTERRUPTION hold ", sizeof("B2_INTERRUPTION hold ") - 1) ||
+        !strncmp(txt, "B2_INTERRUPTION ready;", sizeof("B2_INTERRUPTION ready;") - 1);
+}
+
 void Con_Print(const char *txt)
 {
     char *p;
@@ -600,15 +609,23 @@ void Con_Print(const char *txt)
     if (!con.initialized)
         return;
 
+    // Keep the complete diagnostic call quiet, including wrapped/multiple lines.
+    // A partial line retains its classification until an explicit line boundary.
+    // The caller's independent Con_SkipNotify setting is never changed here.
+    bool diagnostic = Con_QuietDiagnostic(txt);
+    int partial = diagnostic && !con.newline ? con.current : -1;
+    if (diagnostic) con.diagnosticNotify = true;
     while (*txt) {
         if (con.newline) {
+            con.diagnosticNotify = diagnostic;
             if (con.newline == '\n') {
-                Con_Linefeed();
+                Con_Linefeed(con.skipNotify || con.diagnosticNotify);
             } else {
-                Con_CarriageRet();
+                Con_CarriageRet(con.skipNotify || con.diagnosticNotify);
             }
             con.newline = 0;
         }
+        bool skipNotify = con.skipNotify || con.diagnosticNotify;
 
         // count word length
         for (p = (char *)txt; *p > 32; p++)
@@ -617,7 +634,7 @@ void Con_Print(const char *txt)
 
         // word wrap
         if (l < con.linewidth && con.x + l > con.linewidth) {
-            Con_Linefeed();
+            Con_Linefeed(skipNotify);
         }
 
         switch (*txt) {
@@ -627,7 +644,13 @@ void Con_Print(const char *txt)
             break;
         default:    // display character and advance
             if (con.x == con.linewidth) {
-                Con_Linefeed();
+                Con_Linefeed(skipNotify);
+            }
+            // Only hide a preceding partial line if diagnostic text actually
+            // joins it, not when the first word wraps onto its own line.
+            if (con.current == partial) {
+                con.times[con.current & CON_TIMES_MASK] = 0;
+                partial = -1;
             }
             p = con.text[con.current & CON_TOTALLINES_MASK].text;
             p[con.x++] = *txt;

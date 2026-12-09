@@ -1,0 +1,715 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Togorian, to the extent of rights held in project additions.
+// CPU fixture. The runner inserts the selected production spans at named markers.
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "b2_weapon_presentation.h"
+
+static void check(bool ok, const char *label, int line)
+{
+    if (!ok) { fprintf(stderr, "FAIL line %d: %s\n", line, label); exit(86); }
+}
+#define assert(x) check((x), #x, __LINE__)
+typedef float vec3_t[3];
+typedef struct { int quantity; } gitem_t;
+typedef struct {
+    struct { const gitem_t *weapon; int hand, inventory[32]; } pers;
+    struct { int gunframe, gunindex; struct { int pm_flags; } pmove;
+        vec3_t viewoffset, gunoffset, gunangles, kick_angles; } ps;
+    const gitem_t *newweapon;
+    struct { bool spectator; } resp;
+    bool weapon_thunk;
+    int buttons, oldbuttons, latched_buttons, weaponstate, grenade_framenum, weapon_sound;
+    int machinegun_shots, ammo_index, anim_priority, anim_end, quad_framenum;
+    bool grenade_blew_up;
+    vec3_t v_angle, kick_origin, kick_angles;
+} gclient_t;
+typedef struct {
+    gclient_t *client;
+    int health, deadflag, inuse, viewheight, pain_debounce_framenum;
+    struct { int modelindex, frame; vec3_t origin; } s;
+} edict_t;
+static edict_t entities[2], *g_edicts=entities;
+static gclient_t player;
+static gitem_t items[12];
+static struct { int framenum; } level;
+static struct { uint32_t epoch; } combat;
+enum { BUTTON_ATTACK=1, WEAPON_READY, WEAPON_ACTIVATING, WEAPON_DROPPING, WEAPON_FIRING,
+    MODELINDEX_PLAYER=255, ANIM_REVERSE=1, ANIM_ATTACK=2, PMF_DUCKED=1,
+    FRAME_crpain4=1, FRAME_crpain1, FRAME_pain304, FRAME_pain301,
+    FRAME_crattak1, FRAME_crattak9, FRAME_attack1, FRAME_attack8,
+    CHAN_ITEM=1, CHAN_WEAPON, CHAN_AUTO, CHAN_VOICE, ATTN_NORM=1, ATTN_IDLE,
+    DEFAULT_BULLET_HSPREAD=1, DEFAULT_BULLET_VSPREAD, MOD_CHAINGUN,
+    svc_muzzleflash, MZ_CHAINGUN1, MZ_SSHOTGUN=20, MULTICAST_PVS, PNOISE_WEAPON,
+    DF_INFINITE_AMMO=1, BASE_FRAMERATE=10, PITCH=0, YAW=1, ROLL=2,
+    LEFT_HANDED=1, CENTER_HANDED=2, GUNINDEX_MASK=0xff, MASK_SHOT=1 };
+#define FRAME_FIRE_FIRST (FRAME_ACTIVATE_LAST + 1)
+#define FRAME_IDLE_FIRST (FRAME_FIRE_LAST + 1)
+#define FRAME_DEACTIVATE_FIRST (FRAME_IDLE_LAST + 1)
+#define VectorCopy(a,b) memcpy((b),(a),sizeof(vec3_t))
+#define VectorSet(v,x,y,z) ((v)[0]=(x),(v)[1]=(y),(v)[2]=(z))
+#define VectorClear(v) VectorSet(v,0,0,0)
+#define VectorScale(a,n,b) do {for(int j=0;j<3;j++) (b)[j]=(a)[j]*(n);} while(0)
+#define VectorAdd(a,b,c) do {for(int j=0;j<3;j++) (c)[j]=(a)[j]+(b)[j];} while(0)
+#define VectorSubtract(a,b,c) do {for(int j=0;j<3;j++) (c)[j]=(a)[j]-(b)[j];} while(0)
+#define VectorMA(a,n,b,c) do {for(int j=0;j<3;j++) (c)[j]=(a)[j]+(n)*(b)[j];} while(0)
+#define DotProduct(a,b) ((a)[0]*(b)[0]+(a)[1]*(b)[1]+(a)[2]*(b)[2])
+#define VectorLength(a) sqrtf(DotProduct(a,a))
+#define CrossProduct(a,b,c) VectorSet(c,(a)[1]*(b)[2]-(a)[2]*(b)[1],(a)[2]*(b)[0]-(a)[0]*(b)[2],(a)[0]*(b)[1]-(a)[1]*(b)[0])
+static void AngleVectors(const float *a,float *f,float *r,float *u)
+{ if(f)VectorSet(f,1,0,0); if(r)VectorSet(r,0,-1,0); if(u)VectorSet(u,0,0,1); }
+static void vectoangles(const float *f,float *a) { VectorClear(a); }
+static void G_ProjectSource(const float *p,const float *d,const float *f,const float *r,float *out)
+{ VectorCopy(p,out); }
+static void P_ProjectSource(edict_t *ent,const float *p,const float *d,const float *f,const float *r,float *out)
+{ G_ProjectSource(p,d,f,r,out); }
+static float crandom(void) { return 0; }
+static unsigned Q_rand(void) { return 1; }
+static bool G_CombatObserver(edict_t *ent) { return false; }
+static void G_ObserverTrace(const char *label, edict_t *ent) {}
+static void ChangeWeapon(edict_t *ent) {}
+static void NoAmmoWeaponChange(edict_t *ent) { assert(false); }
+static const gitem_t *b2w_item(unsigned slot) { return items+slot; }
+static edict_t *b2w_live_player(void) { return entities[1].health>0 ? entities+1 : NULL; }
+static bool is_quad;
+static int is_silenced;
+typedef struct { float value; } cvar_t;
+static cvar_t stock_flags;
+static const cvar_t *deathmatch=&stock_flags,*dmflags=&stock_flags,*aimfix=&stock_flags;
+static unsigned volleys,bullets,flashes,noises,charges,events;
+static int last_flash;
+#define fire_bullet(...) (++bullets)
+#define fire_shotgun(...) (++volleys)
+static void G_CombatInventory(edict_t *ent,int i,int count,const char *label)
+{ ent->client->pers.inventory[i]=count; charges++; }
+static void PlayerNoise(edict_t *ent,const float *p,int n) { noises++; }
+static void write_byte(int n) { last_flash=n; }
+static void write_short(int n) {}
+static void multicast(const float *p,int n) { flashes++; }
+static void sound(edict_t *e,int channel,int index,float vol,float attenuation,float delay) {}
+static int soundindex(const char *s) { return 0; }
+typedef struct { bool startsolid,allsolid; float fraction; } trace_t;
+enum geometry { FREE, SOLID, MALFORMED, CORRECTABLE, TOO_FAR, INVALID_MODEL, INVALID_AIM, INVALID_DESIRED };
+static enum geometry geometry;
+static unsigned trace_calls;
+static int block_after_events=-1;
+static bool animated_only,invalid_animated;
+static trace_t map_trace(const float *a,const float *mins,const float *maxs,const float *b,edict_t *e,int mask)
+{
+    trace_calls++;
+    if (geometry==MALFORMED) return (trace_t){.fraction=NAN};
+    if (geometry==SOLID || (!animated_only && block_after_events>=0 && (int)events>=block_after_events) ||
+        (animated_only && b[0]==25 && block_after_events>=0 && (int)events>=block_after_events))
+        return (trace_t){.startsolid=true,.fraction=0};
+    if (geometry==CORRECTABLE && trace_calls==1) return (trace_t){.fraction=.5f};
+    return (trace_t){.fraction=1};
+}
+static struct {
+    trace_t (*trace)(const float*,const float*,const float*,const float*,edict_t*,int);
+    void (*sound)(edict_t*,int,int,float,float,float);
+    int (*soundindex)(const char*);
+    void (*WriteByte)(int),(*WriteShort)(int);
+    void (*multicast)(const float*,int);
+    int (*dprintf)(const char*,...);
+} gi={map_trace,sound,soundindex,write_byte,write_short,multicast,printf};
+static uint32_t now,number,handle;
+static uint64_t serial;
+static unsigned hand,slot;
+static b2w_epochs_t epochs;
+static b2wm_key_t key;
+static b2w_host_t b2w_host;
+static bool requested;
+static b2c_snapshot_t b2_controller_sample;
+static b2w_selector_t b2w_selector;
+static struct { bool fire_ready556,valid,wait_neutral; unsigned destination; b2c_intent_t intent; } b2_controller;
+static struct {
+    bool firing,headset_waiting,ui_interrupted,walk_ready,walk_release_required;
+    bool stopped,recenter_pending,handoff_position_pending,world_waiting,world_rebinding;
+    struct { bool dead; } combat_state;
+} b2_client;
+static bool b2w_actions_suppressed;
+static struct { bool active; } b2w_blocked_preview;
+static int b2w_last_refusal,fire_source;
+static uint64_t b2w_pending_token;
+static unsigned binding;
+static float selector,items_button;
+enum { B2B_FIRE, B2B_SELECT, B2B_ITEMS };
+static int B2B_Source(unsigned action,unsigned dominant) { return fire_source; }
+static unsigned B2B_Revision(void) { return binding; }
+static float B2B_Value(const b2c_snapshot_t *p,unsigned action,unsigned dominant,unsigned axis)
+{
+    if (action==B2B_SELECT) return selector;
+    if (action==B2B_ITEMS) return items_button;
+    return p->hands[fire_source/6].trigger;
+}
+/* HOLD_STATE */
+static bool enabled(void) { return true; }
+static uint32_t milliseconds(void) { return now; }
+static bool nominal(const b2wn_state_t *state,const b2we_owner_t *owner,b2wn_pose_t *out)
+{
+    if (!owner) return false;
+    out->pose=owner->packet.pose;
+    if (animated_only && block_after_events>=0 && (int)events>=block_after_events)
+        out->pose.origin[0]=invalid_animated ? 200 : 25;
+    VectorCopy(out->pose.origin,out->anchor);
+    return true;
+}
+bool B2WM_Query(const void *model,unsigned version,unsigned size,b2wm_info_t *out)
+{ *out=(b2wm_info_t){.key=key}; return model==&key && geometry!=INVALID_MODEL; }
+bool B2WM_Desired(const void *model,const b2wm_key_t *k,const b2w_pose_t *aim,float desired[3])
+{ VectorCopy(aim->origin,desired); return geometry!=INVALID_DESIRED; }
+void B2WP_RetireView(void) {}
+/* POSE */
+#define B2W_TRACE_ENGINE(why,now,line) ((void)0)
+#define B2W_CAUSE(check,why) (check)
+/* ENGINE_HOLD */
+/* TRANSPORT */
+/* CLEAR_HOLD */
+/* PRESENTATION */
+static bool current(b2w_packet_t *out) { return B2W_CurrentAt(out,now); }
+static bool blocked(b2w_packet_t *out) { return B2W_BlockedAt(out,now); }
+static bool aged_hold(b2w_gap_t *out,bool (*accept)(const b2w_gap_t *))
+{ return B2W_AgedHoldAt(out,now) && B2W_AcceptAgedHold(out,accept); }
+static bool emitted(const b2we_event_t *e)
+{
+    bool accepted=B2WE_Record(e);
+    if (accepted) events++;
+    return accepted;
+}
+/* GAME_TRACE */
+/* GAME_CHECKS */
+/* GAME_FIRE */
+// The real presentation and emission callbacks consult admitted game state.
+// The fixture supplies one local client, its mapped model and inventory.
+enum { KEY_GAME=1 };
+static struct { int key_dest; } cls={KEY_GAME};
+typedef b2wm_key_t model_t;
+static model_t *MOD_ForHandle(unsigned h) { return h==handle ? &key : NULL; }
+bool B2W_HideBodyReticle(void) { return requested; }
+static bool B2XR_InteractionReady(void) { return !b2_client.headset_waiting; }
+static bool B2_UISimulationHeld(void) { return b2_client.ui_interrupted; }
+static bool B2_InputFocused556(void) { return b2_controller.destination==B2C_GAME; }
+static uint32_t Sys_Milliseconds(void) { return now; }
+static bool inventory(b2w_inventory_t *out)
+{
+    *out=(b2w_inventory_t){.epoch=combat.epoch+1,.current=slot,.pending=-1,.owned=1u<<slot};
+    return entities[1].health>0;
+}
+bool SV_B2WeaponAPI(b2w_game_api_t *out)
+{
+    *out=(b2w_game_api_t){.version=B2W_API,.size=sizeof(*out),.inventory=inventory,
+        .motion=b2wn_motion,.grenade=b2w_grenade};
+    return true;
+}
+/* ENGINE_OWNER */
+/* STOCK_WEAPONS */
+
+static void stock_tick(edict_t *ent)
+{
+    if (B2W_WeaponBegin(ent)) {
+        if (slot==2) Weapon_SuperShotgun(ent);
+        else if (slot==4) Weapon_Chaingun(ent);
+        // Delayed weapons only exercise command admission here. Their stock
+        // cooldown and grenade interruption have separate existing coverage.
+        else if (slot==5 || slot==10) {
+            if (player.weaponstate==WEAPON_READY && (player.buttons&BUTTON_ATTACK) &&
+                B2W_WeaponStart(ent)) player.weaponstate=WEAPON_FIRING;
+        } else assert(false);
+        B2W_WeaponEnd(ent);
+    }
+}
+static void client_command(edict_t *ent, const b2w_command_t *ucmd)
+{
+    gclient_t *client=ent->client;
+    /* CLIENT_EDGE */
+}
+#define Think_Weapon stock_tick
+static void enter_game_command(edict_t *ent,const b2w_command_t *cmd,bool allow_edge)
+{
+    gclient_t *client=ent->client;
+    client_command(ent,cmd);
+    if (client->latched_buttons&BUTTON_ATTACK) {
+        assert(allow_edge);
+        /* THINK_EDGE */
+    }
+}
+static void tick(void)
+{
+    level.framenum++;
+    edict_t *ent=entities+1; gclient_t *client=ent->client;
+    /* SERVER_TICK */
+}
+
+static void reset(unsigned weapon)
+{
+    memset(&b2w_fire,0,sizeof(b2w_fire));
+    memset(&b2wn_previous,0,sizeof(b2wn_previous));
+    memset(&b2we_pending,0,sizeof(b2we_pending));
+    memset(&b2w_transport,0,sizeof(b2w_transport));
+    memset(entities,0,sizeof(entities)); memset(&player,0,sizeof(player));
+    entities[1].client=&player; entities[1].health=100; entities[1].inuse=true;
+    entities[1].viewheight=22; entities[1].s.modelindex=MODELINDEX_PLAYER;
+    slot=weapon; items[slot].quantity=slot==2 ? 2 : 1;
+    player.pers.weapon=items+slot; player.ammo_index=1; player.pers.inventory[1]=100;
+    player.weaponstate=WEAPON_READY; player.ps.gunframe=slot==2 ? 18 : 32;
+    epochs=(b2w_epochs_t){1,1,1,1,1,1};
+    key=(b2wm_key_t){.slot=slot,.calibration=B2WM_CALIBRATION,.generation=1};
+    key.sha256[0]=42; hand=0; handle=9; combat.epoch=2;
+    memset(&b2w_hold,0,sizeof(b2w_hold)); memset(&b2w_selector,0,sizeof(b2w_selector));
+    memset(&b2_controller_sample,0,sizeof(b2_controller_sample));
+    fire_source=1; binding=1; b2w_actions_suppressed=b2w_blocked_preview.active=false;
+    b2w_pending_token=0; selector=items_button=0; b2_client.firing=b2_client.walk_ready=true;
+    b2_client.ui_interrupted=b2_client.headset_waiting=b2_client.walk_release_required=false;
+    b2_controller.fire_ready556=b2_controller.valid=true; b2_controller.destination=B2C_GAME;
+    b2_controller_sample.ready=true;
+    for (unsigned h=0;h<2;h++) {
+        b2c_hand_t *s=&b2_controller_sample.hands[h];
+        s->aim_active556=s->aim_valid=s->aim_tracked556=true; s->aim_orientation[3]=1;
+    }
+    b2_controller_sample.hands[0].ready556=b2_controller_sample.hands[1].ready556=B2C_TRIGGER556;
+    level.framenum=100; now=1000; serial=0x100000000ULL; number=0; requested=true;
+    volleys=bullets=flashes=noises=charges=events=0; block_after_events=-1;
+    animated_only=invalid_animated=false;
+    b2w_host=(b2w_host_t){.size=sizeof(b2w_host),.version=B2W_API,.milliseconds=milliseconds,
+        .current=current,.context=B2W_Context,.emission_owner=B2WE_Owner,.emitted=emitted,
+        .nominal_enabled=enabled,.nominal=nominal,.blocked=blocked,.aged_hold=aged_hold,.refusal=B2W_Refusal};
+}
+static bool publication(enum geometry shape,bool physical)
+{
+    static const b2w_game_api_t api={.size=sizeof(api),.version=B2W_API,
+        .capabilities=B2W_CAP_PREVIEW|B2W_CAP_FIRE,.preview=b2w_preview};
+    geometry=shape; trace_calls=0;
+    b2_controller.intent.attack=physical && !b2w_actions_suppressed;
+    b2w_packet_t packet={.game_epoch=combat.epoch+1,.weapon=(int)slot,.slot=-1,
+        .attack=b2_controller.intent.attack};
+    packet.pose=(b2w_pose_t){.epochs=epochs,.serial=++serial,.pose_time=now,.capture_ms=now,
+        .head_ms=now,.hand=hand,.forward={1,0,0},.right={0,-1,0},.up={0,0,1}};
+    VectorSet(packet.pose.origin,shape==TOO_FAR ? 200 : 15,0,22);
+    if (shape==INVALID_AIM) VectorClear(packet.pose.forward);
+    b2_controller_sample.hands[fire_source/6].trigger=physical ? .91f : 0;
+    b2_controller_sample.serial=b2w_selector.serial=serial;
+    b2_controller_sample.capture_ms=b2_controller_sample.head_ms=now;
+    b2w_inventory_t checked={.current=slot,.pending=player.newweapon ? 4 : -1,.epoch=combat.epoch+1};
+    B2W_SetContext(requested,&epochs,physical,now);
+    b2wp_source_t presentation={0};
+    bool blocked=false,move_only=false;
+    bool calibrated=B2WP_TryPreview(&packet,&presentation,handle,&key,&api,now,&blocked,&move_only);
+    if (shape==MALFORMED || shape==TOO_FAR) assert(!calibrated && !blocked && move_only);
+    if (shape==INVALID_MODEL || shape==INVALID_AIM || shape==INVALID_DESIRED)
+        assert(!calibrated && !blocked && !move_only);
+    if (calibrated) {
+        if (shape==CORRECTABLE) assert(presentation.preview[0]>0 && presentation.preview[0]<15);
+        /* CLEAR_PUBLICATION */
+        b2w_blocked_preview.active=false;
+        return packet.attack;
+    }
+    if (move_only) {
+        bool first=!b2w_blocked_preview.active;
+        /* OBSTRUCTED_PUBLICATION */
+        b2_controller.intent.attack=false;
+        b2w_actions_suppressed=b2w_selector.rearm=b2w_blocked_preview.active=true;
+        assert(!B2W_Ready(now));
+        if (!blocked) assert(!packet.hold && !b2w_hold.id);
+        return false;
+    }
+refuse:
+    b2w_hold.id=0; B2W_Reset();
+    return false;
+}
+
+static bool b2tp_enabled(void) { return true; }
+static bool b2tp_use=true;
+enum { BUTTON_USE=2 };
+static struct { int integer; } tracked={1},dominant={0};
+static unsigned engine_buttons(void)
+{
+    struct { b2w_command_t cmd; } cl={0};
+    #define b2_tracked_weapon (&tracked)
+    #define b2_controller_dominant (&dominant)
+    /* ENGINE_BUTTONS */
+    return cl.cmd.buttons;
+}
+enum transport_mode { NORMAL, BACKUP, EXPIRED, USED };
+static void command(enum geometry shape,bool physical,enum transport_mode mode,bool allow_edge)
+{
+    now+=8; number++;
+    bool attack=publication(shape,physical);
+    unsigned buttons=engine_buttons();
+    assert(!attack || (buttons&BUTTON_ATTACK));
+    if (b2w_actions_suppressed) assert(!(buttons&BUTTON_USE));
+    b2w_command_t cmd={.buttons=buttons,.forward=71,.msec=8};
+    B2W_Finalise(number,&cmd,now);
+    B2W_BeginPacket(number); B2W_Bind(number,0,number,&cmd,now);
+    if (mode==EXPIRED) now+=101;
+    if (mode==USED) { B2W_Enter(number,0,&cmd,true,now); B2W_Leave(); }
+    if (B2W_Enter(number,0,&cmd,mode!=BACKUP,now)) cmd.buttons&=~BUTTON_ATTACK;
+    assert(cmd.forward==71);
+    if (mode==NORMAL && shape==SOLID && b2w_hold.id && requested) {
+        b2w_packet_t p; b2wp_record_t r; b2we_owner_t o;
+        assert(blocked(&p) && !p.attack && !current(&p) && !B2WE_Owner(&o));
+        assert(!B2WP_CurrentAt(&r,now));
+    }
+    enter_game_command(entities+1,&cmd,allow_edge);
+    B2W_Leave();
+}
+static void press(unsigned weapon, int cut)
+{
+    reset(weapon);
+    command(FREE,false,NORMAL,false);
+    animated_only=weapon==2 && cut>=0;
+    block_after_events=cut;
+    command(FREE,true,NORMAL,true);
+    assert(player.weaponstate==WEAPON_FIRING);
+    assert(player.weapon_thunk); tick(); assert(!player.weapon_thunk);
+}
+static void sustained(void)
+{
+    press(2,-1); assert(volleys==2 && charges==1);
+    for (int i=0;i<14;i++) {
+        command(SOLID,true,NORMAL,false); tick();
+        assert(events==2 && flashes==1 && player.pers.inventory[1]==98);
+    }
+    assert(player.weaponstate==WEAPON_READY);
+    command(CORRECTABLE,true,NORMAL,false); assert(events==2); tick();
+    check(volleys==4 && events==4, "held fire resumed on its stock tick", __LINE__);
+    assert(flashes==2 && noises==2 && charges==2 && player.pers.inventory[1]==96);
+}
+static void partial(unsigned weapon)
+{
+    unsigned events_before=0,flashes_before=0;
+    int ammo_before=100;
+    press(weapon,weapon==2 ? 1 : -1);
+    if (weapon==4) {
+        // Let the selected stock spin-up reach its three-bullet frame.
+        while (player.ps.gunframe<15) { command(FREE,true,NORMAL,false); tick(); }
+        events_before=events; flashes_before=flashes; ammo_before=player.pers.inventory[1];
+        block_after_events=(int)events_before+2;
+        tick();
+    }
+    int discharged=weapon==2 ? 1 : 2;
+    assert(events==events_before+discharged && charges==flashes_before+1);
+    assert(flashes==charges && noises==charges);
+    assert(player.pers.inventory[1]==ammo_before-2 && b2w_fire.recovering);
+    assert(weapon==2 ? volleys==1 && last_flash==MZ_SSHOTGUN
+                     : bullets==events_before+2 && last_flash==MZ_CHAINGUN1+1);
+    int recovery_ticks=(weapon==2 ? 19 : 33)-player.ps.gunframe;
+    int ammo=player.pers.inventory[1];
+    block_after_events=-1;
+    for (int i=0;i<recovery_ticks;i++) {
+        command(i%2 ? FREE : SOLID,true,NORMAL,false); tick();
+        assert(events==events_before+discharged && flashes==flashes_before+1 && player.pers.inventory[1]==ammo);
+        if (i+1<recovery_ticks) assert(player.weaponstate==WEAPON_FIRING);
+    }
+    assert(player.weaponstate==WEAPON_READY && !b2w_fire.recovering);
+    command(FREE,true,NORMAL,false); tick();
+    assert(player.weaponstate==WEAPON_FIRING);
+    assert(events==events_before+discharged+(weapon==2 ? 2 : 1));
+    assert(player.pers.inventory[1]==ammo-(weapon==2 ? 2 : 1));
+    assert(flashes==flashes_before+2 && noises==flashes && charges==flashes);
+}
+enum interruption { LOST_POSE, STALE, RELEASED, NEW_HOLD, CHANGED_HAND, CHANGED_MODEL,
+    CHANGED_HANDLE, MAP, RECENTRE, ACTION, XR, OWNER, CALIBRATION, DEATH,
+    SWITCH, SELECTION_PENDING, MODE, DUPLICATE, REUSED_ORDINAL, MALFORMED_RANGE,
+    MENU, HEADSET, NOT_FOCUSED, FIRE_UNAVAILABLE, SELECTOR, ITEM_SELECTOR, RELEASE_GATE,
+    SAMPLE_GAP, COUNT };
+static void boundaries(void)
+{
+    for (int why=0;why<COUNT;why++) {
+        press(2,-1); command(SOLID,true,NORMAL,false); tick();
+        switch (why) {
+        case LOST_POSE: command(MALFORMED,true,NORMAL,false); break;
+        case MALFORMED_RANGE: command(TOO_FAR,true,NORMAL,false); break;
+        case STALE: command(FREE,true,EXPIRED,false); break;
+        case RELEASED: command(SOLID,false,NORMAL,false); break;
+        case NEW_HOLD: binding++; fire_source=7; break;
+        case CHANGED_HAND: hand=1; break;
+        case CHANGED_MODEL: key.generation++; break;
+        case CHANGED_HANDLE: handle++; break;
+        case MAP: combat.epoch++; epochs.world++; break;
+        case RECENTRE: epochs.recentre++; break;
+        case ACTION: epochs.action++; break;
+        case XR: epochs.xr++; break;
+        case OWNER: epochs.owner++; break;
+        case CALIBRATION: epochs.calibration++; break;
+        case DEATH:
+            entities[1].health=0; entities[1].deadflag=1;
+            command(FREE,true,NORMAL,false); entities[1].health=100; entities[1].deadflag=0; break;
+        case SWITCH: B2W_WeaponChanged(entities+1); break;
+        case SELECTION_PENDING: player.newweapon=items+4; break;
+        case MENU: b2_client.ui_interrupted=true; break;
+        case HEADSET: b2_client.headset_waiting=true; break;
+        case NOT_FOCUSED: b2_controller.destination=B2C_BLOCKED; break;
+        case FIRE_UNAVAILABLE: b2_controller_sample.hands[0].ready556=0; break;
+        case SELECTOR: selector=.8f; break;
+        case ITEM_SELECTOR: items_button=.8f; break;
+        case RELEASE_GATE: b2_client.walk_release_required=true; break;
+        case SAMPLE_GAP: serial++; break;
+        case MODE: requested=false; command(FREE,false,NORMAL,false); requested=true; break;
+        case DUPLICATE: command(SOLID,true,BACKUP,false); break;
+        case REUSED_ORDINAL: command(SOLID,true,USED,false); break;
+        }
+        for (int i=0;i<18;i++) { command(FREE,true,NORMAL,false); tick(); }
+        assert(events==2 && flashes==1 && charges==1 && player.pers.inventory[1]==98);
+    }
+    for (unsigned delayed=5;delayed<=10;delayed+=5) {
+        press(delayed,-1);
+        command(SOLID,true,NORMAL,false); tick();
+        for (int i=0;i<5;i++) {
+            command(FREE,true,NORMAL,false); tick();
+            assert(!(player.buttons&BUTTON_ATTACK) && !b2w_fire.owned && events==0);
+        }
+    }
+}
+static void keyboard(void)
+{
+    reset(2); requested=false; b2w_host.nominal_enabled=NULL;
+    b2w_command_t cmd={.buttons=BUTTON_ATTACK};
+    client_command(entities+1,&cmd); assert(player.latched_buttons&BUTTON_ATTACK);
+    stock_tick(entities+1); tick();
+    assert(volleys==2 && flashes==1 && charges==1 && !events && player.pers.inventory[1]==98);
+}
+static void reuse_sample(unsigned elapsed)
+{
+    // Distinct bound command, unchanged native sample and game frame.
+    now+=elapsed; number++;
+    b2w_command_t cmd={.buttons=engine_buttons(),.forward=71,.msec=8};
+    B2W_Finalise(number,&cmd,now); B2W_BeginPacket(number);
+    B2W_Bind(number,0,number,&cmd,now);
+    if (B2W_Enter(number,0,&cmd,true,now)) cmd.buttons&=~BUTTON_ATTACK;
+    enter_game_command(entities+1,&cmd,false);
+    assert(!(player.buttons&BUTTON_ATTACK) && !(player.latched_buttons&BUTTON_ATTACK));
+    B2W_Leave();
+}
+static void shared_sample(bool final_clip,bool expire)
+{
+    press(2,final_clip ? 1 : -1);
+    if (!final_clip) command(SOLID,true,NORMAL,false);
+    unsigned discharged=events;
+    int ammo=player.pers.inventory[1];
+    uint32_t capture=now;
+    block_after_events=-1;
+    reuse_sample(8); reuse_sample(24); reuse_sample(8);
+    assert(b2w_fire.hold_ms==capture && events==discharged && player.pers.inventory[1]==ammo);
+    if (expire) {
+        reuse_sample(61);
+        assert(now-capture==101);
+    }
+    for (int i=0;i<16;i++) { command(FREE,true,NORMAL,false); tick(); }
+    if (expire) assert(events==discharged && player.pers.inventory[1]==ammo);
+    else assert(events==discharged+2 && player.pers.inventory[1]==ammo-2);
+}
+static void replaced_publication(void)
+{
+    press(2,-1); command(SOLID,true,NORMAL,false);
+    number++; b2w_command_t cmd={.forward=71,.msec=8};
+    B2W_Finalise(number,&cmd,now); B2W_BeginPacket(number); B2W_Bind(number,0,number,&cmd,now);
+    now+=1; publication(FREE,false);
+    B2W_Enter(number,0,&cmd,true,now);
+    b2w_packet_t p;
+    assert(!blocked(&p) && !current(&p));
+    enter_game_command(entities+1,&cmd,false); B2W_Leave();
+    for (int i=0;i<16;i++) { command(FREE,true,NORMAL,false); tick(); }
+    assert(events==2 && player.pers.inventory[1]==98);
+}
+static void invalid_animated_muzzle(void)
+{
+    reset(2); command(FREE,false,NORMAL,false);
+    animated_only=invalid_animated=true; block_after_events=1;
+    command(FREE,true,NORMAL,true); tick();
+    assert(volleys==1 && events==1 && player.pers.inventory[1]==98);
+    block_after_events=-1;
+    for (int i=0;i<18;i++) { command(FREE,true,NORMAL,false); tick(); }
+    assert(volleys==1 && charges==1 && flashes==1 && player.pers.inventory[1]==98);
+}
+static void blocked_tap(void)
+{
+    reset(2); command(FREE,false,NORMAL,false);
+    command(SOLID,true,NORMAL,false); command(SOLID,false,NORMAL,false);
+    for (int i=0;i<4;i++) { command(FREE,false,NORMAL,false); tick(); }
+    assert(!events && !flashes && !charges && player.pers.inventory[1]==100);
+}
+static void invalid_inputs(void)
+{
+    for (int shape=INVALID_MODEL;shape<=INVALID_DESIRED;shape++) {
+        press(2,-1); command(SOLID,true,NORMAL,false); tick();
+        command((enum geometry)shape,true,NORMAL,false); tick();
+        for (int i=0;i<18;i++) { command(FREE,true,NORMAL,false); tick(); }
+        assert(events==2 && player.pers.inventory[1]==98);
+    }
+}
+static void pre_emission(void)
+{
+    reset(2); command(FREE,false,NORMAL,false);
+    // Another weapon think already ran in this server frame. A legitimate
+    // press may have armed the command without reaching a stock fire callback.
+    player.weapon_thunk=true; command(FREE,true,NORMAL,true);
+    assert(!events && !charges && player.weaponstate==WEAPON_READY);
+    command(SOLID,true,NORMAL,false); tick();
+    assert(!events && !charges);
+    command(FREE,true,NORMAL,false); assert(!events); tick();
+    assert(events==2 && charges==1 && player.pers.inventory[1]==98);
+}
+static void reticle_gate(void)
+{
+    press(2,-1); command(SOLID,true,NORMAL,false); tick();
+    b2w_packet_t witness; assert(blocked(&witness)); assert(!b2w_clear_fire_hold(now,&witness));
+    command(FREE,true,NORMAL,false);
+    b2w_packet_t actual,changed; assert(current(&actual));
+    assert(b2w_clear_fire_hold(now,NULL) && b2w_clear_fire_hold(now,&actual));
+    assert(!b2w_clear_fire_hold(now,&witness) && !b2w_clear_fire_hold(now+101,&actual));
+    changed=actual; changed.pose.serial--; assert(!b2w_clear_fire_hold(now,&changed));
+    changed=actual; changed.pose.serial++; assert(!b2w_clear_fire_hold(now,&changed));
+    changed=actual; changed.hold++; assert(!b2w_clear_fire_hold(now,&changed));
+    changed=actual; changed.pose.epochs.owner++; assert(!b2w_clear_fire_hold(now,&changed));
+    changed=actual; changed.blocked=true; assert(!b2w_clear_fire_hold(now,&changed));
+    b2w_pending_token=1; assert(!b2w_clear_fire_hold(now,&actual)); b2w_pending_token=0;
+    b2w_selector.open=true; assert(!b2w_clear_fire_hold(now,&actual)); b2w_selector.open=false;
+    now+=8; assert(publication(FREE,true)); assert(current(&actual));
+    assert(actual.pose.serial+1==serial && b2w_clear_fire_hold(now,&actual));
+    changed=actual; changed.pose.capture_ms=now-101; assert(!b2w_clear_fire_hold(now,&changed));
+    b2_controller.intent.attack=false; assert(!b2w_clear_fire_hold(now,&actual));
+}
+// A refresh can publish a pose without finalising a command. A bound command
+// can also wait for the local server while a newer pose reaches the engine.
+static void between_commands(const char *name)
+{
+    bool malformed=!strcmp(name,"malformed-queued");
+    bool duplicate=!strcmp(name,"duplicate-queued");
+    bool expired=!strcmp(name,"expired-queued");
+    bool foreign=!strcmp(name,"foreign-queued");
+    bool deadline=!strcmp(name,"tick-deadline");
+    bool queued_deadline=!strcmp(name,"queued-deadline");
+    bool invalid=malformed || duplicate || expired || foreign || deadline || queued_deadline;
+    bool queued=(invalid && !deadline) || !strcmp(name,"queued-clear") || !strcmp(name,"queued-flicker") ||
+        !strcmp(name,"queued-batch");
+    bool batch=!strcmp(name,"queued-batch");
+    bool flicker=!strcmp(name,"unconsumed-flicker") || !strcmp(name,"queued-flicker");
+    assert(queued || flicker || deadline || !strcmp(name,"tick-before-command"));
+    press(2,-1);
+    assert(volleys==2 && events==2 && flashes==1 && player.pers.inventory[1]==98);
+    uint64_t original_hold=b2w_hold.id;
+    assert(original_hold);
+    b2w_command_t pending={.forward=71,.msec=8};
+    uint32_t sequence=number+1;
+    if (queued) {
+        now+=queued_deadline ? 2 : 8;
+        assert(publication(FREE,true));
+        pending.buttons=engine_buttons();
+        assert(pending.buttons&BUTTON_ATTACK);
+        number++;
+        B2W_Finalise(number,&pending,now);
+        if (batch) {
+            now+=8;
+            assert(publication(FREE,true));
+            B2W_Finalise(++number,&pending,now);
+        }
+        B2W_BeginPacket(sequence);
+        B2W_Bind(sequence,0,sequence,&pending,now);
+        if (batch) B2W_Bind(sequence,1,number,&pending,now);
+    }
+    now+=11;
+    assert(!publication(SOLID,true));
+    assert(b2w_hold.id==original_hold && !(engine_buttons()&BUTTON_ATTACK));
+    if (flicker) {
+        now+=11;
+        assert(publication(FREE,true));
+    }
+    if (queued) {
+        // The pre-obstruction command cannot grant a shot even after a newer
+        // clear preview. Only a subsequent clear command can restore firing.
+        if (expired) {
+            // The old queued command expires while each physically held,
+            // verified blocked native observation is independently fresh.
+            for (int i=0;i<9;i++) { now+=11; assert(!publication(SOLID,true)); }
+        }
+        if (queued_deadline) {
+            // Consume the queued command at age 95 ms, with a much newer
+            // obstruction. Its own source time still limits continuation.
+            for (int i=0;i<7;i++) { now+=11; assert(!publication(SOLID,true)); }
+            now+=7; assert(!publication(SOLID,true));
+        }
+        if (malformed) pending.side++;
+        if (foreign) sequence++;
+        for (unsigned i=0;i<(batch || duplicate ? 2u : 1u);i++) {
+            b2w_command_t wire=pending;
+            assert(B2W_Enter(sequence,batch ? i : 0,&wire,true,now));
+            wire.buttons&=~BUTTON_ATTACK;
+            enter_game_command(entities+1,&wire,false);
+            B2W_Leave();
+        }
+    }
+    if (!flicker || queued) {
+        tick();
+        assert(!(player.buttons&BUTTON_ATTACK) && !(player.latched_buttons&BUTTON_ATTACK));
+    }
+    if (deadline) {
+        // Nine further 10 ms observations bring the original clear command
+        // to age 101 ms. A newer blocked sample and a tick may only suppress.
+        for (int i=0;i<9;i++) { now+=10; assert(!publication(SOLID,true)); tick(); }
+    }
+    if (queued_deadline) {
+        for (int i=0;i<7;i++) { now+=10; assert(!publication(SOLID,true)); }
+        now+=5; assert(!publication(SOLID,true));
+    }
+    assert(events==2 && charges==1 && player.pers.inventory[1]==98);
+    // Every tick below receives a fresh clear held command. Stock must finish
+    // recovery and the next volley must cost exactly two shells once.
+    for (int i=0;i<20 && events==2;i++) {
+        command(FREE,true,NORMAL,false);
+        assert(events==2 && charges==1);
+        bool ready=player.weaponstate==WEAPON_READY;
+        tick();
+        if (events!=2) assert(ready);
+    }
+    if (invalid) {
+        check(volleys==2 && events==2 && flashes==1 && noises==1 && charges==1 &&
+              player.pers.inventory[1]==98,"unusable queued command cancelled held fire",__LINE__);
+        return;
+    }
+    check(volleys==4 && events==4 && flashes==2 && noises==2 && charges==2 &&
+          player.pers.inventory[1]==96,"held super shotgun resumed after independent publication and server updates",__LINE__);
+}
+
+static void new_command_after_emission(void)
+{
+    reset(2);
+    command(FREE,false,NORMAL,false);
+    command(FREE,true,NORMAL,true);
+    assert(events==2 && charges==1 && player.weapon_thunk);
+    b2w_command_t next={.buttons=engine_buttons(),.forward=71,.msec=8};
+    now+=8; number++;
+    B2W_Finalise(number,&next,now); B2W_BeginPacket(number);
+    B2W_Bind(number,0,number,&next,now);
+    assert(!B2W_Enter(number,0,&next,true,now));
+    enter_game_command(entities+1,&next,false);
+    b2we_owner_t actual;
+    check(!b2w_fire.rearm && (player.buttons&BUTTON_ATTACK) && B2WE_Owner(&actual),
+          "new command sharing a pose kept its held firing owner",__LINE__);
+    assert(actual.number==number && actual.packet.pose.serial==serial);
+    b2wp_record_t shown;
+    assert(B2W_Presentation(&shown) && !shown.emission_pose && !shown.emission_serial);
+    B2W_Leave();
+    assert(events==2 && charges==1);
+    tick();
+    for (int i=0;i<20 && events==2;i++) { command(FREE,true,NORMAL,false); tick(); }
+    assert(events==4 && charges==2 && player.pers.inventory[1]==96);
+}
+
+int main(int argc,char **argv)
+{
+    if (argc==2) {
+        if (!strcmp(argv[1],"same-pose-after-emission")) new_command_after_emission();
+        else between_commands(argv[1]);
+        puts("PASS: held fire across independent publication, command and server updates");
+        return 0;
+    }
+    assert(argc==1);
+    sustained(); partial(2); partial(4); boundaries(); keyboard();
+    for (int final_clip=0;final_clip<2;final_clip++)
+        for (int expire=0;expire<2;expire++) shared_sample(final_clip!=0,expire!=0);
+    replaced_publication(); invalid_animated_muzzle(); blocked_tap(); invalid_inputs(); reticle_gate(); pre_emission();
+    puts("PASS: real command transport, client edges, game collision, stock super-shotgun/chaingun cadence, partial ammunition and events");
+    return 0;
+}

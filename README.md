@@ -1,8 +1,10 @@
 # Q2RTX VR
 
+**Version 0.8.5** improves held-trigger firing recovery, adds live Cross/Circle aiming-mark customisation and restores VR teleport effects when jumping. See the [release notes](docs/RELEASE-NOTES.md).
+
 Q2RTX VR brings Quake II RTX's single-player campaign to virtual reality through OpenXR, using your own game installation. Designed and directed by Togorian, with Codex-assisted implementation.
 
-**Download:** Get [Q2RTX-VR-v0.8.4.zip](https://github.com/Togorian/Q2RTX-VR/releases/latest), check its SHA-256 against the supplied `.sha256` file and follow the [installation instructions](docs/INSTALLING.md).
+**Download:** Get [Q2RTX-VR-v0.8.5.zip](https://github.com/Togorian/Q2RTX-VR/releases/latest), check its SHA-256 against the supplied `.sha256` file and follow the [installation instructions](docs/INSTALLING.md).
 
 Q2RTX VR is an unofficial, fan-made modification by Togorian. It is not affiliated with, sponsored by or endorsed by NVIDIA, id Software, Bethesda Softworks or ZeniMax, or by any headset or runtime provider. All third-party names and trademarks remain the property of their respective owners. Quake is a trademark of its owner. You need the full Quake II game data installed with Quake II RTX to play. The free three-level demo alone is not supported.
 

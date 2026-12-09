@@ -8,6 +8,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "../../../../baseline/b2-consolidated215/inputs/origin-058/quad-views/source/src/client/client.h"
 #include "../b2_fresh_profile514.h"
+#include "../../../rc-refine466/source/b2_crosshair_settings.h"
 #include "../../../../baseline/b2-denoiser-state233/source/b2_denoiser_state.h"
 #include "../../../../baseline/b2-denoiser-state233/source/b2_denoiser_history.inc"
 #include "../../../../baseline/b2-consolidated215/inputs/origin-040/include/refresh/b2_menu151.h"
@@ -48,6 +49,7 @@ static struct {
     bool ui_enabled, ui_manual_pause, ui_paused;
     bool ui_interrupted, ui_resume_request, ui_recovery_ready;
     bool ui_manual_resume582;
+    bool ui_controller_only;
     unsigned ui_good_frames582;
     uint64_t ui_good_serial582;
     uint32_t ui_good_capture582, ui_good_input582, ui_good_actions582;
@@ -158,6 +160,7 @@ bool B2_HeadsetWaiting(void)
         (!b2_client.world_epoch || b2_client.headset_waiting);
 }
 static cvar_t *b2_tracked_weapon;
+static cvar_t *b2_fire_recovery_trace;
 static bool b2move_eligible301(uint32_t now);
 #include "../../../../baseline/b2-feedback-vignette308/source/b2_comfort_release308.h"
 static b2_comfort_release308_t b2_comfort_release308;
@@ -177,6 +180,8 @@ static bool b2tp_enabled(void);
 static void b2tp_cancel(void);
 static int b2tp_geometry(entity_t beams[B2TP_GUIDE_ENTITIES]);
 static cvar_t *b2_world_reticle, *b2_world_reticle_scale;
+static cvar_t *b2_crosshair_cvars[B2_CH_COUNT];
+static cvar_t *b2_crosshair_shape_cvar,*b2_crosshair_radius;
 static uint32_t b2w_owner_epoch=1;
 static int b2w_config_hand=-1, b2w_config_turn=-1;
 static uint64_t b2w_published_serial;
@@ -189,6 +194,12 @@ static uint32_t b2w_pending_ms, b2w_pending_game_epoch;
 static int b2w_pending_slot=-1;
 static bool b2w_pending_sent;
 static bool b2w_waiting_input;
+static struct {
+    uint64_t id, last_blocked; // Last sample suppressed by obstruction or cached-head expiry.
+    b2wp_source_t previous;
+    uint32_t game_epoch, binding;
+    int fire_source;
+} b2w_hold;
 static int b2w_last_refusal;
 static struct {
     bool active;
@@ -197,6 +208,60 @@ static struct {
     uint32_t handle;
     b2w_inventory_t inventory;
 } b2w_blocked_preview;
+
+// Observe transitions before retirement. Consecutive identical reasons are
+// coalesced and the allowance is shared across maps for this process.
+static unsigned b2w_trace_count;
+static const char *b2w_trace_last;
+static uint64_t b2w_trace_last_hold;
+static int b2w_trace_last_line;
+#define B2W_CAUSE(check, why) ((check) || (trace_reason=(why),false))
+#define B2W_TRACE_ENGINE(why, now, line) do { \
+    if (b2_fire_recovery_trace && b2_fire_recovery_trace->integer && b2w_trace_count<255) \
+        b2w_trace_engine((why),(now),(line)); \
+} while (0)
+static void b2w_trace_engine(const char *why, uint32_t now, int line)
+{
+    if (b2w_trace_last && line==b2w_trace_last_line && b2w_hold.id==b2w_trace_last_hold &&
+        !strcmp(why,b2w_trace_last)) return;
+    b2w_trace_last=why;b2w_trace_last_line=line;b2w_trace_last_hold=b2w_hold.id;
+    const b2c_snapshot_t *s=&b2_controller_sample;
+    const b2c_hand_t *l=&s->hands[0], *r=&s->hands[1];
+    unsigned hand=(unsigned)b2_controller_dominant->integer;
+    int fire=-1,select=-1,items=-1;
+    if (b2b_initialised && hand<2) {
+        fire=b2b_source(&b2b_live,B2B_FIRE,hand);
+        select=b2b_source(&b2b_live,B2B_SELECT,hand);
+        items=b2b_source(&b2b_live,B2B_ITEMS,hand);
+    }
+    Com_Printf("B2_FIRE_ENGINE why=%s line=%d ms=%u sample=%llu published=%llu hold=%llu previous=%llu blocked=%llu "
+        "age=%u/%u previous_age=%u/%u trigger=%.3f/%.3f grip=%.3f/%.3f active=%u/%u ready=%u/%u blocked_actions=%u/%u "
+        "dominant=%u sources=%d/%d/%d select=%.3f items=%.3f attack=%d fire_ready=%d selector=%d/%d/%llu pending=%d "
+        "suppressed=%d valid=%d neutral_wait=%d walk=%d/%d owner=%u world=%u\n",
+        why,line,now,(unsigned long long)s->serial,(unsigned long long)b2w_published_serial,
+        (unsigned long long)b2w_hold.id,(unsigned long long)b2w_hold.previous.aim.serial,
+        (unsigned long long)b2w_hold.last_blocked,now-s->capture_ms,now-s->head_ms,
+        now-b2w_hold.previous.aim.capture_ms,now-b2w_hold.previous.aim.head_ms,
+        l->trigger,r->trigger,l->squeeze,r->squeeze,l->active556,r->active556,l->ready556,r->ready556,
+        l->blocked556,r->blocked556,hand,fire,select,items,b2b_value(s,select,0),b2b_value(s,items,0),b2_controller.intent.attack,
+        b2_controller.fire_ready556,b2w_selector.open,b2w_selector.rearm,
+        (unsigned long long)b2w_selector.serial,b2w_pending_token!=0,b2w_actions_suppressed,
+        b2_controller.valid,b2_controller.wait_neutral,b2_client.walk_ready,
+        b2_client.walk_release_required,b2w_owner_epoch,b2_client.world_epoch);
+    if (++b2w_trace_count==255) Com_Printf("B2_FIRE_ENGINE trace_limit=256\n");
+}
+// A clear held input can pass the Fire gate while selector release is pending.
+// Rendering must additionally own the same consumed, clear command pose.
+static bool b2w_clear_fire_hold(uint32_t now, const b2w_packet_t *shown)
+{
+    if (!b2w_hold.id || !b2w_hold.last_blocked || b2w_blocked_preview.active ||
+        b2w_selector.open || b2w_pending_token || !b2_controller.intent.attack ||
+        b2w_hold.previous.aim.serial!=b2_controller_sample.serial ||
+        !B2W_HoldCurrent(b2w_hold.id,now) || !B2W_Ready(now)) return false;
+    return !shown || (!shown->blocked && shown->attack && shown->hold==b2w_hold.id &&
+        shown->pose.serial>b2w_hold.last_blocked && shown->pose.serial<=b2w_hold.previous.aim.serial &&
+        B2W_PoseCurrent(&shown->pose,&b2w_hold.previous.aim.epochs,now));
+}
 static bool b2w_move_only_ready(uint32_t now);
 static bool b2w_input_move_only556(uint32_t now);
 static bool b2_controller_locomotion556(uint32_t now);
@@ -646,6 +711,7 @@ void B2_BeginWorldChange(const char *reason)
     b2_reference_retire397();
     b2_client.walk_release_required=true;
     b2_client.ui_paused=false; b2_client.ui_interrupted=true;
+    b2_client.ui_controller_only=false;
     b2_client.ui_resume_request=b2_client.ui_recovery_ready=false;
     b2_client.audio_pending=false; b2_client.history.valid=false;
     b2_client.origin_latched=false; b2_client.reference_yaw=0;
@@ -839,6 +905,7 @@ static b2cp_state_t b2_pause;
 
 static void b2_clear_walk_input(void)
 {
+    if (b2w_hold.id) B2W_TRACE_ENGINE("clear-walk-input",Sys_Milliseconds(),__LINE__);
     b2_client.recenter_crouch_held=false;
     b2_screen_phase338=0;
     b2_inventory_cancel342();
@@ -849,7 +916,7 @@ static void b2_clear_walk_input(void)
     b2rs_retire();
     // A retired owner identity is never recycled within this process.
     if (b2w_owner_epoch) b2w_owner_epoch=b2w_owner_epoch==UINT32_MAX ? 0 : b2w_owner_epoch+1;
-    b2w_published_serial=0;
+    b2w_published_serial=0;b2w_hold.id=0;
     B2W_CancelSelector(&b2w_selector);b2w_selector.configured=false;
     b2w_actions_suppressed=true;b2w_pending_token=0;b2w_pending_slot=-1;
     b2w_pending_sent=false;b2w_move_latched=false;b2w_waiting_input=false;b2w_blocked_preview.active=false;
@@ -956,12 +1023,39 @@ static bool b2_ui_validate_hold(void)
 
 // This boundary owns only the stock give-all pickup HUD delta. The held
 // player, simulation clocks and world remain subject to the ordinary checks.
-static bool b2_ui_give_all_available(void)
+// A deliberate keyboard console command does not consume controller input.
+// Keep the gameplay hold, but permit these two commands when only the hands
+// changed or became unavailable and the current headset/world remains owned.
+static bool b2_ui_console_interruption_allowed(bool fresh_head)
+{
+    if (!b2_client.ui_interrupted) return true;
+    if (!b2_client.ui_controller_only || !B2_ControllerFocusMode556() ||
+        cls.active!=ACT_ACTIVATED || !(cls.key_dest&KEY_CONSOLE) ||
+        !b2_client.ui_recovery_ready || b2_client.headset_waiting ||
+        b2_client.recenter_pending || b2_client.handoff_position_pending || B2_RealignActive391() ||
+        b2_client.stopped || b2_client.world_waiting || b2_client.world_rebinding ||
+        b2_client.history.frame_open || !B2XR_InteractionReady() || B2XR_StopRequested() ||
+        b2_client.ui_xr_epoch!=B2XR_InterruptionEpoch()) return false;
+    if (fresh_head) {
+        b2rs_head_t head;
+        if (!B2XR_ReadHeadInput(&head) || !head.valid || !head.generation ||
+            head.generation!=B2XR_InputGeneration()) return false;
+    }
+    return true;
+}
+
+static struct {
+    bool active, interrupted, controller_only;
+    unsigned world;
+    uint32_t interruption, input_generation;
+} b2_ui_give_owner;
+
+static bool b2_ui_give_all_available(bool fresh_head)
 {
     return B2_UIPaused() && b2_client.lifecycle && b2_client.combat &&
         b2_client.frozen && b2_client.walk_ready && !b2_client.stopped &&
         !b2_client.world_waiting && !b2_client.world_rebinding &&
-        !b2_client.ui_interrupted && !b2_client.history.frame_open &&
+        b2_ui_console_interruption_allowed(fresh_head) && !b2_client.history.frame_open &&
         B2_InputFocused556() && B2XR_InteractionReady() &&
         (cls.key_dest & KEY_CONSOLE) && cls.serverAddress.type == NA_LOOPBACK &&
         sv_running->integer && cl.maxclients == 1;
@@ -970,7 +1064,8 @@ static bool b2_ui_give_all_available(void)
 bool B2_UIBeginGiveAll(player_state_t *before)
 {
     b2_combat_state_t state;
-    if (!before || !b2_ui_give_all_available() || !b2_ui_validate_hold()) return false;
+    b2_ui_give_owner.active=false;
+    if (!before || !b2_ui_give_all_available(true) || !b2_ui_validate_hold()) return false;
     if (!SV_B2CombatState(&cl.frame.ps, &state)) {
         b2_stop_at(__func__, __LINE__); return false;
     }
@@ -978,6 +1073,12 @@ bool B2_UIBeginGiveAll(player_state_t *before)
     *before = b2_client.ui_player;
     b2_clear_walk_input(); CL_B2ReleaseButtons();
     b2_client.walk_release_required = true;
+    b2_ui_give_owner.active=true;
+    b2_ui_give_owner.interrupted=b2_client.ui_interrupted;
+    b2_ui_give_owner.controller_only=b2_client.ui_controller_only;
+    b2_ui_give_owner.world=b2_client.world_epoch;
+    b2_ui_give_owner.interruption=B2XR_InterruptionEpoch();
+    b2_ui_give_owner.input_generation=B2XR_InputGeneration();
     return true;
 }
 
@@ -985,7 +1086,15 @@ void B2_UIEndGiveAll(const player_state_t *before)
 {
     int frame; player_state_t player, expected; vec3_t origin;
     b2_combat_state_t state;
-    if (!before || !b2_ui_give_all_available() ||
+    bool owner=b2_ui_give_owner.active && b2_ui_give_owner.world==b2_client.world_epoch &&
+        b2_ui_give_owner.interrupted==b2_client.ui_interrupted &&
+        b2_ui_give_owner.controller_only==b2_client.ui_controller_only &&
+        b2_ui_give_owner.interruption==B2XR_InterruptionEpoch() &&
+        b2_ui_give_owner.input_generation==B2XR_InputGeneration();
+    b2_ui_give_owner.active=false;
+    // Admission checked head freshness before the synchronous stock command.
+    // Its completion checks ownership, not a new age deadline after effects.
+    if (!before || !owner || !b2_ui_give_all_available(false) ||
         memcmp(before, &b2_client.ui_player, sizeof(*before)) ||
         !SV_B2PauseState(&frame, &player, origin) ||
         frame != b2_client.ui_server_frame ||
@@ -1042,6 +1151,7 @@ static void b2_ui_apply_pause(void)
 // Call only outside an XR/renderer frame; pause preparation may parse packets.
 static void b2_interrupt_kind582(const char *reason, bool manual)
 {
+    b2_client.ui_controller_only=false;
     B2B_Invalidate();
     b2_headset_wait_unavailable();
     b2_resume_reset();
@@ -1067,6 +1177,21 @@ static void b2_interrupt_kind582(const char *reason, bool manual)
 }
 
 static void b2_interrupt(const char *reason) { b2_interrupt_kind582(reason, true); }
+
+static void b2_controller_interrupt(bool manual)
+{
+    b2rs_head_t head;
+    bool controller_only=(!b2_client.ui_interrupted || b2_client.ui_controller_only) &&
+        B2_ControllerFocusMode556() && B2_InputFocused556() && B2XR_InteractionReady() &&
+        !B2XR_StopRequested() && b2_client.ui_xr_epoch==B2XR_InterruptionEpoch() &&
+        B2XR_ReadHeadInput(&head) && head.valid && head.generation &&
+        head.generation==B2XR_InputGeneration();
+    b2_interrupt_kind582("controller-input-unavailable-or-profile-change",manual);
+    // A previous stronger interruption cannot be replaced by a later hand loss.
+    b2_client.ui_controller_only=controller_only && b2_client.ui_interrupted &&
+        !b2_client.stopped && !b2_client.headset_waiting &&
+        !b2_client.world_waiting && !b2_client.world_rebinding;
+}
 static bool b2_manual_interruption582(bool epoch_changed)
 {
     return epoch_changed || !B2XR_Focused582() ||
@@ -1252,7 +1377,7 @@ static bool b2_ui_gamemap(const char *text, size_t length)
     }
     if (!B2_UIPaused() || !b2_client.lifecycle || !b2_client.combat ||
         !b2_client.frozen || !b2_client.walk_ready || b2_client.stopped ||
-        b2_client.world_waiting || b2_client.world_rebinding || b2_client.ui_interrupted ||
+        b2_client.world_waiting || b2_client.world_rebinding || !b2_ui_console_interruption_allowed(true) ||
         b2_client.history.frame_open || !b2_client.world_epoch || b2_client.world_epoch==UINT_MAX ||
         cls.state!=ca_active || !cl.frame.valid || !B2_InputFocused556() ||
         !(cls.key_dest&KEY_CONSOLE) || cls.serverAddress.type!=NA_LOOPBACK || cls.demo.playback ||
@@ -1337,7 +1462,7 @@ bool B2_UIConsole(const char *text)
         return false; // Ordinary console exec; reviewed fragment lives in own home.
     }
     if (!strcmp(command,"give all")) {
-        if (!b2_ui_give_all_available() || !b2_ui_validate_hold()) goto unsupported;
+        if (!b2_ui_give_all_available(true) || !b2_ui_validate_hold()) goto unsupported;
         // Preserve ordinary buffering/forwarding. The server rechecks the hold
         // when this command arrives, including focus lost after it was queued.
         Cbuf_AddText(&cmd_buffer, "give all\n");
@@ -1643,7 +1768,8 @@ static void b2_filter_input(void)
                 }
                 cl.cmd.upmove=b2_client.vertical ? b2_controller.intent.up : 0;
                 cl.localmove[0]=cl.cmd.forwardmove; cl.localmove[1]=cl.cmd.sidemove; cl.localmove[2]=cl.cmd.upmove;
-                if (b2_client.firing && (!(b2_tracked_weapon && b2_tracked_weapon->integer) || !b2w_actions_suppressed) && b2_controller.intent.attack &&
+                if (b2_client.firing && (!(b2_tracked_weapon && b2_tracked_weapon->integer) ||
+                    !b2w_actions_suppressed || b2w_clear_fire_hold(Sys_Milliseconds(),NULL)) && b2_controller.intent.attack &&
                     b2c_aim_usable556(&b2_controller_sample,b2_controller_dominant->integer,Sys_Milliseconds())) cl.cmd.buttons=BUTTON_ATTACK;
                 if(b2tp_enabled() && b2tp_use && !b2w_actions_suppressed && !b2w_selector.open && !b2w_selector.rearm && !b2w_pending_token)cl.cmd.buttons|=BUTTON_USE;
             }
@@ -2031,6 +2157,7 @@ static void b2_freeze_f(void)
         b2_client.ui_manual_pause = b2_headset_bootstrapping &&
             !b2_menu_transition && cl_paused->integer == 2;
         b2_client.ui_interrupted = b2_headset_bootstrapping;
+        b2_client.ui_controller_only = false;
         if (b2_menu_transition) b2_client.ui_xr_epoch=b2_menu_interruption;
         b2_client.advancing = true;
         b2_client.ui_enabled = b2_same_map_ui->integer == 1;
@@ -2171,8 +2298,10 @@ static bool b2_reticle_aim(const refdef_t *fd, const b2wv_visual_t *visual, cons
         return b2_reticle_vector(out->forward) && b2_reticle_vector(out->right) && b2_reticle_vector(out->up);
     }
     if (b2_controller.requested) {
-        if (b2w_actions_suppressed || b2w_selector.open || b2w_selector.rearm ||
-            b2w_pending_token || !visual || visual->handle!=(uint32_t)gun->model ||
+        if (b2w_selector.open || b2w_pending_token || !visual ||
+            ((b2w_actions_suppressed || b2w_selector.rearm) &&
+             !b2w_clear_fire_hold(Sys_Milliseconds(),&visual->owner.packet)) ||
+            visual->handle!=(uint32_t)gun->model ||
             visual->model!=model || visual->frame!=gun->frame ||
             visual->oldframe!=gun->oldframe || visual->backlerp!=gun->backlerp) return false;
         memcpy(matrix,visual->matrix,sizeof(matrix));
@@ -2224,7 +2353,8 @@ static bool b2_reticle_aim(const refdef_t *fd, const b2wv_visual_t *visual, cons
 }
 
 // Visual water placement only; an opaque/entity hit caps every ray.
-// At most three CL_Trace calls per ray: centre plus 24 arm endpoints = 75.
+// At most three CL_Trace calls per ray: Cross has 24 endpoints (75 calls),
+// Circle has 48 endpoints (147 calls), including each shape's centre ray.
 // No per-frame cache. Reverse tracing supports an ordinary single water span;
 // disconnected pools / intervening air gaps are not a first-exit guarantee.
 static bool b2_reticle_trace(const vec3_t origin, const vec3_t end, trace_t *trace)
@@ -2276,7 +2406,19 @@ static bool b2_reticle_project(const vec3_t origin, const vec3_t centre,
     return b2_reticle_vector(projected);
 }
 
-static int b2_reticle_geometry(const b2_reticle_aim_t *aim, float scale, entity_t beams[12])
+static bool b2_reticle_project_xy(const b2_reticle_aim_t *aim,const vec3_t centre,
+    float x,float y,float max_span,vec3_t projected)
+{
+    // Preserve the original Cross axis/offset arithmetic exactly.
+    if (y==0.f) return b2_reticle_project(aim->origin,centre,aim->right,x,max_span,projected);
+    if (x==0.f) return b2_reticle_project(aim->origin,centre,aim->up,y,max_span,projected);
+    vec3_t axis;
+    for (unsigned i=0;i<3;i++) axis[i]=aim->right[i]*x+aim->up[i]*y;
+    return b2_reticle_project(aim->origin,centre,axis,1.f,max_span,projected);
+}
+
+static int b2_reticle_geometry(const b2_reticle_aim_t *aim, float scale,
+    entity_t beams[B2_CROSSHAIR_MAX_SEGMENTS])
 {
     vec3_t end,centre;
     trace_t trace;
@@ -2287,29 +2429,36 @@ static int b2_reticle_geometry(const b2_reticle_aim_t *aim, float scale, entity_
     VectorCopy(trace.endpos,centre);
     float raw_distance=Distance(aim->origin,centre);
     if (!isfinite(raw_distance) || raw_distance<=.000001f) return 0;
-    float distance=max(4.f,raw_distance);
-    float near_scale=min(1.f,distance/256.f);
-    int diameter=max(1,min(3,(int)floorf(3.f*near_scale+.5f)));
-    float alpha=.95f*min(1.f,3.f*near_scale/(float)diameter);
-    float outer=min(4.f,tanf(DEG2RAD(.75f*scale))*distance),inner=outer*.80f;
+    float values[B2_CH_COUNT];
+    for (unsigned i=0;i<B2_CH_COUNT;i++) values[i]=b2_crosshair_cvars[i]->value;
+    b2_crosshair_layout_t layout;
+    if (!b2_crosshair_layout(raw_distance,scale,values,&layout)) return 0;
+    int shape=b2_crosshair_shape(b2_crosshair_shape_cvar->value);
+    b2_crosshair_segment_t segments[B2_CROSSHAIR_MAX_SEGMENTS];
+    int segment_count=b2_crosshair_segments(&layout,shape,b2_crosshair_radius->value,segments);
+    float outer=layout.outer,inner=layout.inner;
+    if (shape==B2_CH_CIRCLE)
+        outer=layout.base_outer*.9f*b2_crosshair_value(B2_CH_LENGTH,b2_crosshair_radius->value)/100.f;
     float max_surface=max(2.f,outer*4.f),max_segment=max(.75f,((outer-inner)/3.f)*6.f);
-    const float *axes[4]={aim->right,aim->right,aim->up,aim->up};
-    const float signs[4]={1.f,-1.f,1.f,-1.f};
     int count=0;
-    for (int arm=0;arm<4;arm++) for (int segment=0;segment<3;segment++) {
+    for (int i=0;i<segment_count;i++) {
         vec3_t start,finish;
-        float offset0=signs[arm]*(inner+(outer-inner)*(float)segment/3.f);
-        float offset1=signs[arm]*(inner+(outer-inner)*(float)(segment+1)/3.f);
-        if (!b2_reticle_project(aim->origin,centre,axes[arm],offset0,max_surface,start) ||
-            !b2_reticle_project(aim->origin,centre,axes[arm],offset1,max_surface,finish)) continue;
+        const b2_crosshair_segment_t *segment=&segments[i];
+        if (shape==B2_CH_CIRCLE) {
+            float dx=segment->x1-segment->x0,dy=segment->y1-segment->y0;
+            max_segment=max(.75f,sqrtf(dx*dx+dy*dy)*6.f);
+        }
+        if (!b2_reticle_project_xy(aim,centre,segment->x0,segment->y0,max_surface,start) ||
+            !b2_reticle_project_xy(aim,centre,segment->x1,segment->y1,max_surface,finish)) continue;
         float span=Distance(start,finish);
         if (!isfinite(span) || span<=.000001f || span>max_segment) continue;
         entity_t *beam=&beams[count++];
         memset(beam,0,sizeof(*beam));
         beam->flags=RF_TRANSLUCENT|RF_BEAM|B2_RF_WORLD_RETICLE;
         beam->skinnum=-1;
-        for (unsigned i=0;i<4;i++) beam->rgba.u8[i]=255;
-        beam->alpha=alpha;beam->frame=diameter;
+        for (unsigned i=0;i<3;i++) beam->rgba.u8[i]=layout.rgb[i];
+        beam->rgba.u8[3]=255;
+        beam->alpha=layout.alpha;beam->frame=layout.diameter;
         VectorCopy(start,beam->origin);VectorCopy(finish,beam->oldorigin);
     }
     return count;
@@ -2350,9 +2499,10 @@ static void b2_reticle_prepare(const b2_frame_t *frame, const b2_view_t *head)
     }
     b2_reticle_clear();b2_client.reticle_tracked=true;
     int first=b2_client.entity_base+b2_client.teleport_count;
+    int needed=b2_crosshair_segment_count(b2_crosshair_shape(b2_crosshair_shape_cvar->value));
     if (!frame || !frame->should_render || !frame->tracking_valid ||
-        frame->predicted_time_ns<=0 || first<0 || first>MAX_ENTITIES-12 ||
-        b2_client.entity_capacity<first+12 || !b2_client.entities) return;
+        frame->predicted_time_ns<=0 || first<0 || first>MAX_ENTITIES-needed ||
+        b2_client.entity_capacity<first+needed || !b2_client.entities) return;
     const entity_t *gun=NULL;
     for (int i=0;i<b2_client.entity_base;i++)
         if (b2_client.entities[i].flags&RF_WEAPONMODEL) { gun=&b2_client.entities[i];break; }
@@ -2462,16 +2612,18 @@ bool B2_ObserveScene(const refdef_t *fd)
                     SHORT2ANGLE(b2_client.anchor_player.delta_angles[i]);
         } else VectorCopy(b2_client.anchor_angles, b2_client.scene.viewangles);
     }
-    entity_t reticle[12],teleport[B2TP_GUIDE_ENTITIES];
-    b2_client.teleport_count=fd->num_entities<=MAX_ENTITIES-(B2TP_GUIDE_ENTITIES+12)?b2tp_geometry(teleport):0;
+    entity_t reticle[B2_CROSSHAIR_MAX_SEGMENTS],teleport[B2TP_GUIDE_ENTITIES];
+    int reticle_needed=b2_crosshair_segment_count(b2_crosshair_shape(b2_crosshair_shape_cvar->value));
+    b2_client.teleport_count=fd->num_entities<=MAX_ENTITIES-(B2TP_GUIDE_ENTITIES+reticle_needed)?b2tp_geometry(teleport):0;
     b2_reticle_aim_t reticle_aim;
     b2_client.reticle_count=0;b2_client.reticle_tracked=false;
     b2_client.weapon_base_valid=false;b2_client.entity_base=fd->num_entities;
     int base=fd->num_entities+b2_client.teleport_count;
-    b2_client.entity_capacity=base+(base<=MAX_ENTITIES-12?12:0);
-    // Reserve all twelve slots before tracing; tracked geometry is prepared
+    b2_client.entity_capacity=base+(base<=MAX_ENTITIES-reticle_needed ?
+        min(B2_CROSSHAIR_MAX_SEGMENTS,MAX_ENTITIES-base):0);
+    // Reserve all selected-shape slots before tracing; tracked geometry is prepared
     // once after the current display transform, never from last frame's overlay.
-    if (!b2_controller.requested && base<=MAX_ENTITIES-12 &&
+    if (!b2_controller.requested && base<=MAX_ENTITIES-reticle_needed &&
         b2_reticle_aim(&b2_client.scene,NULL,NULL,&reticle_aim))
         b2_client.reticle_count=b2_reticle_geometry(&reticle_aim,
             b2_world_reticle_scale->value,reticle);
@@ -2776,7 +2928,7 @@ static void b2wv_prepare(const b2_frame_t *frame, const float reference[3],
     b2w_packet_t candidate=owner.packet;candidate.pose=aim;
     b2wp_source_t visual;
     model_t *model=MOD_ForHandle(owner.source.handle);
-    if (!B2WP_TryPreview(&candidate,&visual,owner.source.handle,model,&bridge,now,NULL) ||
+    if (!B2WP_TryPreview(&candidate,&visual,owner.source.handle,model,&bridge,now,NULL,NULL) ||
         !B2WP_DisplayApply(&owner,&aim,visual.preview,frame->predicted_time_ns,Sys_Milliseconds())) return;
     for (int i=0;i<b2_client.scene.num_entities;i++) {
         entity_t *e=&b2_client.entities[i];
@@ -2851,6 +3003,7 @@ static void b2_finish_interruption256(bool accepted_pair,bool ended,bool rendere
             Com_Printf("B2_CONTROLLER_RESUME completion=%s; manual/menu intent unchanged.\n",accepted?"accepted":"refused");
         if (accepted) {
             b2_client.ui_interrupted = false;
+            b2_client.ui_controller_only = false;
             b2_client.ui_good_frames582 = 0;
             b2_client.ui_manual_resume582 = false;
             if (automatic) Com_Printf("VR tracking recovered; controls released, resuming.\n");
@@ -2976,7 +3129,7 @@ bool B2_RenderStereo(void)
     }
     if (b2_client.world_rebinding) {
         b2_client.world_rebinding=false;
-        b2_client.ui_interrupted=true; b2_ui_apply_pause();
+        b2_client.ui_interrupted=true; b2_client.ui_controller_only=false; b2_ui_apply_pause();
         if (b2_client.stopped) return true;
     }
     b2_reticle_retire();
@@ -3222,6 +3375,7 @@ bool B2_RenderStereo(void)
         b2_client.reference_yaw=reference_yaw;
         b2_client.origin_latched=true; b2_client.recenter_epoch++;
         b2_client.headset_waiting=false; b2_client.ui_interrupted=false;
+        b2_client.ui_controller_only=false;
         b2_menu_transition=false;
         b2_client.ui_resume_request=false; b2_client.ui_recovery_ready=false;
         b2_client.walk_ready=true; b2_client.walk_release_required=true;
@@ -3543,9 +3697,10 @@ bool B2W_HUDState(b2w_hud_t *out, uint32_t now)
     return out->open || out->rearm || out->status!=B2W_UI_NONE;
 }
 
-static void b2w_suppress_actions(void)
+static void b2w_suppress_actions(bool suspended)
 {
     b2w_blocked_preview.active=false;
+    if (!suspended) b2w_hold.id=0;
     memset(&b2_controller.intent,0,sizeof(b2_controller.intent));
     b2_controller.attack=false;b2_controller.crouch=false;b2_controller.turn_clock_valid=false;b2_controller.turn_ms=0;
     b2_controller.snap_ready=false;b2w_move_latched=false;
@@ -3842,6 +3997,53 @@ static bool b2w_input_move_only556(uint32_t now)
         !b2c_aim_usable556(&b2_controller_sample,b2_controller_dominant->integer,now);
 }
 
+// Only a hold that started on an ordinary, clear sample can survive obstruction.
+static void b2w_track_fire_hold(b2w_packet_t *packet, const b2wp_source_t *source,
+    const b2w_inventory_t *inventory, bool blocked, uint32_t now)
+{
+    unsigned hand=source->aim.hand;
+    int fire_source=B2B_Source(B2B_FIRE,hand);
+    float pressure=B2B_Value(&b2_controller_sample,B2B_FIRE,hand,0);
+    const char *trace_reason=NULL;
+    bool available=B2W_CAUSE(fire_source>=0 && fire_source<12 && b2_controller.fire_ready556 &&
+        (b2_controller_sample.hands[fire_source/6].ready556&B2C_TRIGGER556),"fire-unavailable") &&
+        B2W_CAUSE(isfinite(pressure) && pressure>=.45f && pressure<=1,"trigger-not-held") &&
+        B2W_CAUSE(b2_client.firing && b2_controller.destination==B2C_GAME && !b2_client.headset_waiting &&
+        !b2_client.ui_interrupted && b2_client.walk_ready && !b2_client.walk_release_required,"game-input-gate") &&
+        B2W_CAUSE(!b2w_selector.open && !b2w_pending_token && inventory->pending<0,"selection-or-switch") &&
+        B2W_CAUSE(inventory->current!=5 && inventory->current!=10,"delayed-weapon") &&
+        B2W_CAUSE(b2w_selector.serial==source->aim.serial,"selector-sample") &&
+        B2W_CAUSE(B2B_Value(&b2_controller_sample,B2B_SELECT,hand,0)<.35f,"selector-grip") &&
+        B2W_CAUSE(B2B_Value(&b2_controller_sample,B2B_ITEMS,hand,0)<.35f,"items-grip");
+    const b2wp_source_t *previous=&b2w_hold.previous;
+    bool cached=B2W_CachedHold(b2w_hold.id,previous->aim.serial,now);
+    bool same=available && B2W_CAUSE(!(blocked && (B2W_Context()&B2W_CONTEXT_SUSPENDED)),"cached-head-obstructed") &&
+        B2W_CAUSE(cached || B2W_HoldCurrent(b2w_hold.id,now),"no-current-hold") &&
+        B2W_CAUSE(previous->aim.serial+1==source->aim.serial,"sample-gap") &&
+        B2W_CAUSE(source->aim.pose_time>=previous->aim.pose_time && previous->aim.hand==hand,"aim-order-or-hand") &&
+        B2W_CAUSE(cached ? B2W_EpochsEqual(&previous->aim.epochs,&source->aim.epochs) &&
+            source->aim.capture_ms!=previous->aim.capture_ms && source->aim.capture_ms-previous->aim.capture_ms<=100 &&
+            (int32_t)(source->aim.head_ms-previous->aim.head_ms)>0 :
+            B2W_PoseCurrent(&previous->aim,&source->aim.epochs,now),"previous-pose") &&
+        B2W_CAUSE(previous->handle==source->handle && !memcmp(&previous->model,&source->model,sizeof(source->model)),"model-change") &&
+        B2W_CAUSE(b2w_hold.game_epoch==inventory->epoch && b2w_hold.binding==B2B_Revision() &&
+            b2w_hold.fire_source==fire_source,"epoch-or-binding") &&
+        B2W_CAUSE(!b2w_actions_suppressed || (b2w_hold.last_blocked && b2w_selector.rearm),"actions-suppressed");
+    if (!same) {
+        if (b2w_hold.id || (pressure>=.45f && (!available || blocked)))
+            B2W_TRACE_ENGINE(trace_reason,now,__LINE__);
+        b2w_hold.id=b2w_hold.last_blocked=0;
+        if (!available || blocked || !packet->attack || b2w_actions_suppressed) return;
+        b2w_hold.id=source->aim.serial;
+    }
+    b2w_hold.previous=*source;b2w_hold.game_epoch=inventory->epoch;
+    b2w_hold.binding=B2B_Revision();b2w_hold.fire_source=fire_source;
+    if (cached) B2W_TRACE_ENGINE("cached-head-fresh-input",now,__LINE__);
+    if (blocked) b2w_hold.last_blocked=source->aim.serial;
+    packet->hold=b2w_hold.id;
+    if (!blocked && b2w_hold.last_blocked) packet->attack=b2_controller.intent.attack=true;
+}
+
 static bool b2w_publish_controller(float yaw, uint32_t now)
 {
     b2w_waiting_input=false;b2w_update_configuration();
@@ -3857,8 +4059,10 @@ static bool b2w_publish_controller(float yaw, uint32_t now)
     // Independent locomotion uses the actual tracked head and current world.
     // No aim packet, selection, teleport or shot is published without an aim.
     if(!b2c_aim_usable556(&b2_controller_sample,b2_controller_dominant->integer,now)){
+        if (b2w_hold.id) B2W_TRACE_ENGINE("aim-unavailable",now,__LINE__);
+        b2w_hold.id=0;
         b2w_input_move_serial556=b2_controller_sample.serial;b2w_input_move_epochs556=epochs;
-        if(!b2w_input_move_only556(now)){b2w_input_move_serial556=0;goto refuse;}
+        if(!b2w_input_move_only556(now)){b2w_input_move_serial556=0;b2w_last_refusal=__LINE__;goto refuse;}
         B2W_CancelSelector(&b2w_selector);b2w_actions_suppressed=true;b2w_pending_token=0;
         memset(&b2w_hud,0,sizeof(b2w_hud));b2w_blocked_preview.active=false;
         B2W_Reset();B2W_SetContext(true,&epochs,false,now);
@@ -3869,12 +4073,12 @@ static bool b2w_publish_controller(float yaw, uint32_t now)
             space.units=b2_units_per_metre->value;
             VectorCopy(b2_client.scene.vieworg,space.anchor_origin);space.anchor_origin[2]+=b2rs_eye();
             vec3_t proposed;VectorCopy(b2_client.input_angles,proposed);
-            if(!isfinite(yaw))goto refuse;
-            for(unsigned i=0;i<3;i++)if(!isfinite(proposed[i]) || fabsf(proposed[i])>720.f)goto refuse;
+            if(!isfinite(yaw)){b2w_last_refusal=__LINE__;goto refuse;}
+            for(unsigned i=0;i<3;i++)if(!isfinite(proposed[i]) || fabsf(proposed[i])>720.f){b2w_last_refusal=__LINE__;goto refuse;}
             proposed[YAW]=remainderf(proposed[YAW]+yaw,360.f);
             for(unsigned i=0;i<3;i++)space.anchor_angles[i]=SHORT2ANGLE((short)(
                 ANGLE2SHORT(proposed[i])+b2_client.anchor_player.delta_angles[i]));
-            if(!b2rs_turn_space(yaw,&space) || !b2w_latch_movement(&space,now))goto refuse;
+            if(!b2rs_turn_space(yaw,&space) || !b2w_latch_movement(&space,now)){b2w_last_refusal=__LINE__;goto refuse;}
             VectorCopy(proposed,b2_client.input_angles);VectorCopy(proposed,cl.viewangles);
             b2rs_commit_turn(yaw,&space);
         if(yaw){b2_turn_published556=true;b2_turn_ms556=now;}b2w_published_serial=b2_controller_sample.serial;
@@ -3913,11 +4117,16 @@ static bool b2w_publish_controller(float yaw, uint32_t now)
             // Stock can finish an animation before another native sample.
             // Retire the obsolete publication, retain the deliberate choice,
             // and wait for fresh input rather than recycling this pose.
-            B2W_Reset();b2w_waiting_input=true;
+            if (b2w_hold.id) B2W_TRACE_ENGINE("same-sample-weapon-change",now,__LINE__);
+            B2W_Reset();b2w_hold.id=0;b2w_waiting_input=true;
             memset(&b2_controller.intent,0,sizeof(b2_controller.intent));
             b2_controller.attack=false;b2_controller.turn_clock_valid=false;
             b2_controller.snap_ready=false;
             return false;
+        }
+        if (b2w_hold.last_blocked && B2W_HoldCurrent(b2w_hold.id,now) &&
+            b2w_hold.previous.aim.serial==b2_controller_sample.serial) {
+            b2_controller.intent.attack=true;B2W_SetContext(true,&epochs,true,now);
         }
         return B2W_Ready(now);
     }
@@ -3948,18 +4157,27 @@ static bool b2w_publish_controller(float yaw, uint32_t now)
     if (!B2W_BuildAim(&b2_controller_sample,b2_controller_dominant->integer,&space,now,&packet.pose)) { b2w_last_refusal=__LINE__; goto refuse; }
     qhandle_t handle=cl.model_draw[cl.frame.ps.gunindex & GUNINDEX_MASK];
     model_t *model=MOD_ForHandle(handle);
-    bool blocked=false;
-    bool calibrated=B2WP_TryPreview(&packet,&presentation,(uint32_t)handle,model,&bridge,now,&blocked);
+    bool blocked=false,move_only=false;
+    bool calibrated=B2WP_TryPreview(&packet,&presentation,(uint32_t)handle,model,&bridge,now,&blocked,&move_only);
     if (calibrated) {
         VectorCopy(space.anchor_origin,presentation.body_origin);
         VectorCopy(space.anchor_angles,presentation.body_angles);
     }
-    if (!calibrated && blocked && (bridge.capabilities&B2W_CAP_FIRE)) {
+    if (!calibrated && move_only && (bridge.capabilities&B2W_CAP_FIRE)) {
         if (!bridge.inventory(&checked) || checked.epoch!=inventory.epoch ||
             checked.current!=inventory.current || checked.pending!=inventory.pending ||
             !(checked.owned&(1u<<inventory.current))) { b2w_last_refusal=__LINE__; goto refuse; }
         bool first=!b2w_blocked_preview.active;
-        B2W_Reset();B2W_SetContext(true,&epochs,false,now);
+        if ((first && (b2w_hold.id || b2_controller.intent.attack)) || (b2w_hold.id && !blocked))
+            B2W_TRACE_ENGINE(blocked?"preview-obstructed":"preview-invalid",now,__LINE__);
+        if (blocked) b2w_track_fire_hold(&packet,&presentation,&checked,true,now);
+        else b2w_hold.id=0;
+        if (!packet.hold) B2W_Reset();
+        B2W_SetContext(true,&epochs,false,now);
+        if (packet.hold) {
+            packet.attack=false;packet.blocked=true;
+            if (!B2W_Publish(&packet,now)) { b2w_last_refusal=__LINE__; goto refuse; }
+        }
         B2W_CancelSelector(&b2w_selector);b2w_pending_token=0;
         memset(&b2w_hud,0,sizeof(b2w_hud));
         b2w_actions_suppressed=true;b2_controller.intent.attack=false;b2_controller.attack=false;
@@ -3977,13 +4195,19 @@ static bool b2w_publish_controller(float yaw, uint32_t now)
     if (!calibrated && (bridge.capabilities&B2W_CAP_FIRE)) { b2w_last_refusal=__LINE__; goto refuse; }
     // Unrepresented assets retain neutral selector
     // transport only. They never gain FIRE or a body-aim display fallback.
-    if ((!calibrated && !bridge.preview(&packet,corrected)) || !bridge.inventory(&checked) ||
+    if ((!calibrated && bridge.preview(&packet,corrected)!=B2W_MUZZLE_CLEAR) || !bridge.inventory(&checked) ||
         checked.epoch!=inventory.epoch || checked.current!=inventory.current ||
         checked.pending!=inventory.pending || !(checked.owned&(1u<<inventory.current))) { b2w_last_refusal=__LINE__; goto refuse; }
     if (!calibrated) for (unsigned i=0;i<3;i++) if (!isfinite(corrected[i])) { b2w_last_refusal=__LINE__; goto refuse; }
     // packet.pose.origin is the calibrated desired muzzle. Its command-owned
     // preview is a separate engine record, never proof that a shot occurred.
+    if (calibrated) b2w_track_fire_hold(&packet,&presentation,&checked,false,now);
+    else b2w_hold.id=0;
+    B2W_SetContext(true,&epochs,packet.attack,now);
     if (calibrated ? !B2WP_Publish(&packet,&presentation,now) : !B2W_Publish(&packet,now)) { b2w_last_refusal=__LINE__; goto refuse; }
+    if (b2w_blocked_preview.active && (packet.hold || b2_controller_sample.hands[0].trigger>=.45f ||
+        b2_controller_sample.hands[1].trigger>=.45f))
+        B2W_TRACE_ENGINE(packet.hold?"preview-clear-held":"preview-clear-without-hold",now,__LINE__);
     if (b2w_blocked_preview.active)
         { if (Cvar_VariableInteger("developer") > 0) Com_Printf("B2_WEAPON_PREVIEW recovered fresh_sample=1\n"); }
     b2w_blocked_preview.active=false;
@@ -3995,9 +4219,11 @@ static bool b2w_publish_controller(float yaw, uint32_t now)
         if(yaw){b2_turn_published556=true;b2_turn_ms556=now;}
     return true;
 refuse:
+    if (b2w_hold.id || b2_controller.intent.attack)
+        B2W_TRACE_ENGINE("publication-refused",now,b2w_last_refusal);
     b2w_input_move_serial556=0;
     B2W_CancelSelector(&b2w_selector);b2w_actions_suppressed=true;b2w_pending_token=0;
-    memset(&b2w_hud,0,sizeof(b2w_hud));b2w_suppress_actions();
+    memset(&b2w_hud,0,sizeof(b2w_hud));b2w_suppress_actions(false);
     B2W_Reset();
     return false;
 }
@@ -4157,8 +4383,7 @@ void B2_ControllerTick(int msec)
              !strcmp(b2c_sample_reason(&b2_controller_sample,sample_now),"capture-age") ||
              !strcmp(b2c_sample_reason(&b2_controller_sample,sample_now),"head-age"));
         b2_menu_cancel253();
-        b2_interrupt_kind582("controller-input-unavailable-or-profile-change",
-            !transient || b2_manual_interruption582(false)); return;
+        b2_controller_interrupt(!transient || b2_manual_interruption582(false)); return;
     }
     if(B2B_TeleportOnly())b2_controller.intent.forward=b2_controller.intent.side=0;
     // The former temporary Y-pause edge now enters the normal menu.
@@ -4277,6 +4502,11 @@ void B2_Init(void)
     b2_haptics_weapons->changed=b2h_options_changed;
     b2_world_reticle=Cvar_Get("b2_world_reticle","0",CVAR_NOARCHIVE);
     b2_world_reticle_scale=Cvar_Get("b2_world_reticle_scale","1",CVAR_NOARCHIVE);
+    b2_crosshair_shape_cvar=Cvar_Get("b2_crosshair_shape","0",CVAR_ARCHIVE);
+    b2_crosshair_radius=Cvar_Get("b2_crosshair_radius","100",CVAR_ARCHIVE);
+    for (unsigned i=0;i<B2_CH_COUNT;i++)
+        b2_crosshair_cvars[i]=Cvar_Get(b2_crosshair_fields[i].name,
+            b2_crosshair_fields[i].initial,CVAR_ARCHIVE);
     b2_input_mode484=Cvar_Get("b2_input_mode","1",CVAR_ARCHIVE);
     b2_controller_input=Cvar_Get("b2_controller_input","0",CVAR_NOSET|CVAR_NOARCHIVE);
     b2_controller_dominant=Cvar_Get("b2_controller_dominant_hand","1",CVAR_NOSET|CVAR_NOARCHIVE);
@@ -4288,6 +4518,7 @@ void B2_Init(void)
     b2_headset_start=Cvar_Get("b2_headset_start","0",CVAR_NOSET|CVAR_NOARCHIVE);
     b2_give_all=Cvar_Get("b2_give_all","0",CVAR_NOSET|CVAR_NOARCHIVE);
     b2_tracked_weapon=Cvar_Get("b2_tracked_weapon","0",CVAR_NOARCHIVE);
+    b2_fire_recovery_trace=Cvar_Get("b2_fire_recovery_trace","0",CVAR_NOARCHIVE);
     cvar_t *requested_lifecycle = Cvar_FindVar("b2_lifecycle");
     int lifecycle_request = requested_lifecycle ? requested_lifecycle->integer : 0;
     b2_lifecycle = Cvar_Get("b2_lifecycle", "0", CVAR_NOSET | CVAR_NOARCHIVE);
@@ -4327,6 +4558,47 @@ void B2_Shutdown(void)
 }
 
 
+// Only an already admitted, clear Fire input may bridge this scheduling gap.
+// Recheck the unmodified cached sample at its original capture to distinguish
+// head ageing from a sample that was already invalid when it was captured.
+static bool b2w_suspend_cached_head(const b2w_epochs_t *epochs, uint32_t now)
+{
+    const b2c_snapshot_t *s=&b2_controller_sample;
+    const b2wp_source_t *previous=&b2w_hold.previous;
+    unsigned hand=(unsigned)b2_controller_dominant->integer;
+    b2w_game_api_t game;
+    b2w_inventory_t inventory;
+    if (!b2w_hold.id || hand>1 || !b2_client.firing || b2_client.headset_waiting || b2_client.ui_interrupted ||
+        cls.state!=ca_active || !cl.frame.valid || cl.frame.ps.pmove.pm_type!=PM_NORMAL ||
+        !B2XR_InteractionReady() || s->xr_generation!=B2XR_InputGeneration() ||
+        s->generation!=B2XR_ActionGeneration594() || b2_controller.destination!=B2C_GAME || !b2_controller.fire_ready556 ||
+        b2_controller.serial!=s->serial || b2_controller.generation!=s->generation ||
+        s->serial!=b2w_published_serial || s->serial!=previous->aim.serial || previous->aim.hand!=hand ||
+        !B2W_EpochsEqual(epochs,&previous->aim.epochs) ||
+        s->capture_ms!=previous->aim.capture_ms || s->head_ms!=previous->aim.head_ms ||
+        now-s->capture_ms>100 || now-s->head_ms<=100 || !b2c_sample_valid(s,s->capture_ms) ||
+        !b2c_aim_usable556(s,hand,s->capture_ms) ||
+        (!s->hands[hand].aim_tracked556 && now-s->hands[hand].aim_tracked_ms556>B2C_POSE_GRACE_MS556) ||
+        b2w_hold.binding!=B2B_Revision() ||
+        b2w_hold.fire_source!=B2B_Source(B2B_FIRE,hand) ||
+        b2w_blocked_preview.active || b2w_pending_token || b2w_selector.open ||
+        !SV_B2WeaponAPI(&game) || !(game.capabilities&B2W_CAP_FIRE) || !game.inventory ||
+        !game.inventory(&inventory) || inventory.epoch!=b2w_hold.game_epoch || inventory.pending>=0 ||
+        inventory.current!=previous->model.slot || inventory.current<0 || inventory.current>=12 ||
+        !(inventory.owned&(1u<<inventory.current)) ||
+        cl.model_draw[cl.frame.ps.gunindex&GUNINDEX_MASK]!=(qhandle_t)previous->handle)
+        return false;
+
+    // A second pre-server check of this same cached input cannot renew it.
+    if (B2W_CachedHold(b2w_hold.id,s->serial,now)) return true;
+    if (!b2_controller.intent.attack || b2w_selector.serial!=s->serial ||
+        (b2w_actions_suppressed && !(b2w_hold.last_blocked && b2w_selector.rearm)) ||
+        !B2W_SuspendHold(b2w_hold.id,s->serial,epochs,&game,now)) return false;
+    b2w_hold.last_blocked=s->serial;
+    B2W_TRACE_ENGINE("cached-head-suspended",now,__LINE__);
+    return true;
+}
+
 // Narrow existing-event poll before local server execution; no input/yaw tick.
 void B2W_PreServerFrame(void)
 {
@@ -4342,16 +4614,37 @@ void B2W_PreServerFrame(void)
     bool death_held=b2_controller.destination==B2C_DEAD && b2_controller.attack;
     b2w_epochs_t epochs={b2_controller_sample.generation,b2_controller_sample.xr_generation,
         b2_client.world_epoch,b2_client.recenter_epoch,b2w_owner_epoch,1};
-    bool eligible=requested && b2_controller_enabled() && b2_controller.valid && !b2_controller.wait_neutral &&
+    uint32_t sample_check_ms=Sys_Milliseconds();
+    bool live=requested && b2_controller_enabled() && b2_controller.valid && !b2_controller.wait_neutral &&
         b2_client.walk_ready && !b2_client.walk_release_required && !b2_client.stopped &&
         b2_client.origin_latched && !b2_client.world_waiting && !b2_client.world_rebinding &&
         !b2_client.combat_state.dead && cl.frame.ps.pmove.pm_type!=PM_FREEZE &&
         !b2_client.recenter_pending && !b2_client.handoff_position_pending && !b2_client.history.frame_open && !B2_UISimulationHeld() &&
-        cls.key_dest==KEY_GAME && B2_InputFocused556() && b2c_sample_valid(&b2_controller_sample,Sys_Milliseconds());
+        cls.key_dest==KEY_GAME && B2_InputFocused556();
+    bool eligible=live && b2c_sample_valid(&b2_controller_sample,sample_check_ms);
+    // The normal event poll can change the action profile after a successor
+    // was bound, before the server consumes that command.
+    if (b2w_hold.id &&
+        (b2_controller_sample.generation!=B2XR_ActionGeneration594() || b2w_hold.binding!=B2B_Revision() ||
+         (eligible && !b2c_aim_usable556(&b2_controller_sample,b2_controller_dominant->integer,sample_check_ms)))) {
+        B2W_TRACE_ENGINE("cached-head-input-changed",sample_check_ms,__LINE__);
+        live=eligible=false;
+    }
+    if (b2w_hold.id && (b2_client.ui_interrupted || b2_client.headset_waiting ||
+        !B2XR_InteractionReady() || b2_controller_sample.xr_generation!=B2XR_InputGeneration())) {
+        B2W_TRACE_ENGINE("pre-server-xr-boundary",Sys_Milliseconds(),__LINE__);
+        b2w_hold.id=0;B2W_Reset();
+    }
+    bool suspended=!eligible && live && b2w_suspend_cached_head(&epochs,sample_check_ms);
+    if (!eligible && !suspended && (b2w_hold.id || b2_controller.intent.attack))
+        B2W_TRACE_ENGINE(live && sample_check_ms-b2_controller_sample.capture_ms>100 ? "pre-server-capture-expired" :
+            live && sample_check_ms-b2_controller_sample.head_ms>100 ? "pre-server-head-expired" :
+            "pre-server-ineligible",sample_check_ms,__LINE__);
     B2W_SetContext(requested,&epochs,eligible && b2_controller.intent.attack,Sys_Milliseconds());
     if (!eligible) {
-        B2W_Reset();B2W_CancelSelector(&b2w_selector);b2w_actions_suppressed=true;b2w_pending_token=0;
-        memset(&b2w_hud,0,sizeof(b2w_hud));b2w_suppress_actions();
+        if (!suspended) B2W_Reset();
+        B2W_CancelSelector(&b2w_selector);b2w_actions_suppressed=true;b2w_pending_token=0;
+        memset(&b2w_hud,0,sizeof(b2w_hud));b2w_suppress_actions(suspended);
         // Weapon context remains disabled. Preserve only currently admitted
         // lifecycle input for the server's fresh-command checks, never firing.
         b2_controller.intent.attack=intermission_attack || death_attack;
@@ -4479,6 +4772,23 @@ bool B2WN_View(entity_t *gun)
 }
 
 bool B2W_Current(b2w_packet_t *out) { return B2W_CurrentAt(out,Sys_Milliseconds()); }
+bool B2W_Blocked(b2w_packet_t *out) { return B2W_BlockedAt(out,Sys_Milliseconds()); }
+bool B2W_AgedHold(b2w_gap_t *out, bool (*accept)(const b2w_gap_t *))
+{
+    uint32_t now=Sys_Milliseconds();
+    if (!B2W_AgedHoldAt(out,now) || out->hold!=b2w_hold.id ||
+        b2w_hold.binding!=B2B_Revision() || b2_controller_sample.generation!=B2XR_ActionGeneration594() ||
+        b2_controller_sample.xr_generation!=B2XR_InputGeneration() || !B2XR_InteractionReady() ||
+        !B2_InputFocused556() || b2_client.ui_interrupted || b2_client.headset_waiting ||
+        b2w_selector.open || b2w_pending_token || b2w_blocked_preview.active) return false;
+    b2wm_info_t info;
+    qhandle_t handle=cl.model_draw[cl.frame.ps.gunindex&GUNINDEX_MASK];
+    if ((uint32_t)handle!=out->handle || !B2WM_Query(MOD_ForHandle(handle),B2WM_VERSION,sizeof(info),&info) ||
+        memcmp(&info.key,&out->model,sizeof(info.key)) ||
+        (out->reason!=B2W_AGE_CACHED_HEAD &&
+         !b2c_aim_usable556(&b2_controller_sample,b2_controller_dominant->integer,now))) return false;
+    return B2W_AcceptAgedHold(out,accept);
+}
 bool B2WE_Owner(b2we_owner_t *out)
 {
     b2wp_record_t presentation;

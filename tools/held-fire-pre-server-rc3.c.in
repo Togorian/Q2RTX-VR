@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Togorian, to the extent of rights held in project additions.
+// Selected from engine_037/reference_b_b2_polish93-r2.c at private rc.3 94b46450b876966b49fe16114a2627e07cf80c59.
+void B2W_PreServerFrame(void)
+{
+    bool requested=b2_tracked_weapon && b2_tracked_weapon->integer!=0 && b2_controller.requested;
+    if ((b2_tracked_weapon && b2_tracked_weapon->integer) || b2w_config_feature) b2w_update_configuration();
+    if (!requested && !B2W_Requested()) return;
+    if (requested) b2w_update_configuration();
+    if (requested && !b2_client.history.frame_open) B2_ProcessInterruptions();
+    bool intermission_attack=b2_controller_intermission_attack(Sys_Milliseconds());
+    bool death_attack=B2_ControllerDeadAttack(Sys_Milliseconds());
+    // Preserve the release latch independently of the one-sample death edge.
+    // Clearing it here would manufacture another edge while fire stays held.
+    bool death_held=b2_controller.destination==B2C_DEAD && b2_controller.attack;
+    b2w_epochs_t epochs={b2_controller_sample.generation,b2_controller_sample.xr_generation,
+        b2_client.world_epoch,b2_client.recenter_epoch,b2w_owner_epoch,1};
+    uint32_t sample_check_ms=0;
+    bool eligible=requested && b2_controller_enabled() && b2_controller.valid && !b2_controller.wait_neutral &&
+        b2_client.walk_ready && !b2_client.walk_release_required && !b2_client.stopped &&
+        b2_client.origin_latched && !b2_client.world_waiting && !b2_client.world_rebinding &&
+        !b2_client.combat_state.dead && cl.frame.ps.pmove.pm_type!=PM_FREEZE &&
+        !b2_client.recenter_pending && !b2_client.handoff_position_pending && !b2_client.history.frame_open && !B2_UISimulationHeld() &&
+        cls.key_dest==KEY_GAME && B2_InputFocused556() &&
+        b2c_sample_valid(&b2_controller_sample,(sample_check_ms=Sys_Milliseconds()));
+    if (b2w_hold.id && (b2_client.ui_interrupted || b2_client.headset_waiting ||
+        !B2XR_InteractionReady() || b2_controller_sample.xr_generation!=B2XR_InputGeneration())) {
+        B2W_TRACE_ENGINE("pre-server-xr-boundary",Sys_Milliseconds(),__LINE__);
+        b2w_hold.id=0;B2W_Reset();
+    }
+    if (!eligible && (b2w_hold.id || b2_controller.intent.attack))
+        B2W_TRACE_ENGINE(sample_check_ms && sample_check_ms-b2_controller_sample.head_ms>100 ?
+            "pre-server-head-expired" : sample_check_ms && sample_check_ms-b2_controller_sample.capture_ms>100 ?
+            "pre-server-capture-expired" : "pre-server-ineligible",sample_check_ms?sample_check_ms:Sys_Milliseconds(),__LINE__);
+    B2W_SetContext(requested,&epochs,eligible && b2_controller.intent.attack,Sys_Milliseconds());
+    if (!eligible) {
+        B2W_Reset();B2W_CancelSelector(&b2w_selector);b2w_actions_suppressed=true;b2w_pending_token=0;
+        memset(&b2w_hud,0,sizeof(b2w_hud));b2w_suppress_actions();
+        // Weapon context remains disabled. Preserve only currently admitted
+        // lifecycle input for the server's fresh-command checks, never firing.
+        b2_controller.intent.attack=intermission_attack || death_attack;
+        b2_controller.attack=intermission_attack || death_held;
+    }
+}

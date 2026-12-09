@@ -1,0 +1,37 @@
+// Copyright (C) 2026 Togorian, to the extent of rights held in project additions.
+/* Modified 11 November 2026: added provenance notice for the Q2RTX VR
+ * source selection. Earlier adaptations retain their original notices;
+ * see docs/MODIFICATIONS.md and docs/PROVENANCE.md. */
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Command handler from c436dc9f5b0cc2cb967fc4f1b6281396d6ffd483.
+void B2W_WeaponCommand(edict_t *ent)
+{
+    if (!b2w_fire_local(ent)) return;
+    if (b2w_fire_death(ent,true)) return;
+    b2w_fire_transition(ent);
+    unsigned context=b2w_fire_context();
+    if ((context&B2W_CONTEXT_COMMAND) && !(context&B2W_CONTEXT_NEW_COMMAND)) {
+        // Recovered movement cannot retire or rearm a live firing cycle.
+        // Keep the last new command's held state without manufacturing a
+        // fresh edge on the next command or invoking Think_Weapon here.
+        if (b2w_fire.requested || b2w_fire.owned || b2w_fire.rearm) {
+            ent->client->buttons=(ent->client->buttons&~BUTTON_ATTACK)|(ent->client->oldbuttons&BUTTON_ATTACK);
+            ent->client->latched_buttons&=~BUTTON_ATTACK;
+        }
+        return;
+    }
+    if (b2w_fire.ordinary) return;
+    bool held=((ent->client->buttons|ent->client->latched_buttons)&BUTTON_ATTACK)!=0;
+    b2w_packet_t p; b2we_owner_t owner;
+    bool valid=b2w_fire.requested && b2w_fire_packet(ent,&p) && b2we_owner(ent,&p,&owner);
+    if ((valid && (!b2w_fire_armed(&p) || !b2we_binding(&owner,&b2w_fire.armed_owner))) || (b2w_fire.owned && (!valid || !b2w_fire_same_cycle(&p)))) b2w_fire_cancel(ent);
+    // Only a real new command can release retirement/rearm, never a cleared cache.
+    if ((b2w_fire_context()&B2W_CONTEXT_NEW_COMMAND) && !held && !b2w_fire.owned &&
+        (!b2w_fire.requested || (valid && !p.attack))) {
+        b2w_fire.rearm=false; b2w_fire.armed=valid;
+        if (valid) { b2w_fire.armed_epochs=p.pose.epochs; b2w_fire.armed_game_epoch=p.game_epoch; b2w_fire.armed_owner=owner; }
+    }
+    if (b2w_fire.rearm || (b2w_fire.requested && (!valid || !p.attack))) {
+        ent->client->buttons&=~BUTTON_ATTACK; ent->client->latched_buttons&=~BUTTON_ATTACK;
+    }
+}

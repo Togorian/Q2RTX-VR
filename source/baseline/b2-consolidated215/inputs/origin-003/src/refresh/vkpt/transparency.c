@@ -175,7 +175,8 @@ void destroy_transparency()
 static bool b2_reticle_beam_valid(const entity_t *beam)
 {
     float radius=cvar_pt_beam_width->value*(float)beam->frame*.5f;
-    if (beam->frame<1 || beam->frame>((beam->flags & B2_RF_TELEPORT_GUIDE)?5:3) || !isfinite(radius) || radius<=0.f ||
+    // The crosshair thickness control permits up to three times its old diameter.
+    if (beam->frame<1 || beam->frame>((beam->flags & B2_RF_TELEPORT_GUIDE)?5:9) || !isfinite(radius) || radius<=0.f ||
         radius>65504.f || !isfinite(beam->alpha) || beam->alpha<=0.f || beam->alpha>1.f) return false;
     for (unsigned i=0;i<3;i++)
         if (!isfinite(beam->origin[i]) || !isfinite(beam->oldorigin[i]) ||

@@ -19,6 +19,12 @@ static struct {
     bool requested, rearm, armed, ordinary, owned, emitted, cancel, in_think, packet_valid, emission;
     bool recovering;
     int recovery_frame;
+    uint64_t hold, hold_serial;
+    uint32_t hold_ms, hold_number;
+    gclient_t *hold_client;
+    const gitem_t *hold_weapon;
+    bool hold_blocked, hold_continued, keep_hold;
+    b2w_gap_t gap;
     bool death, death_ready, death_pending;
     b2w_packet_t packet;
     b2we_owner_t armed_owner, cycle_owner;
@@ -27,6 +33,45 @@ static struct {
     b2w_pose_t nominal;
     vec3_t ray_forward, ray_right, ray_up, body_forward, body_right, body_up;
 } b2w_fire;
+static bool b2w_trace_clip_held(void) { return b2w_fire.hold!=0; }
+static uint64_t b2w_trace_resume_hold;
+static void b2w_trace_game(const char *why, edict_t *ent, const b2w_packet_t *p)
+{
+    static const char *last;
+    static uint64_t last_hold;
+    uint64_t hold=b2w_fire.hold ? b2w_fire.hold : b2w_fire.gap.hold;
+    if (last && hold==last_hold && !strcmp(why,last)) return;
+    last=why;last_hold=hold;
+    uint32_t now=b2w_host.milliseconds();
+    b2w_gap_t detail={0};
+    bool refused=!strcmp(why,"command-packet") || !strcmp(why,"command-owner") ||
+        !strcmp(why,"tick-packet") || !strcmp(why,"tick-owner") ||
+        !strcmp(why,"aged-hold-cancelled") || !strcmp(why,"cached-head-intent-cancelled");
+    char extra[256]={0};
+    if (refused && b2w_host.refusal) {
+        const char *stage=b2w_host.refusal(&detail);
+        uint32_t observed=detail.observed_ms ? detail.observed_ms : now;
+        snprintf(extra,sizeof(extra)," stage=%s observed_ms=%u cmd_known=%d seq=%u ordinal=%u cmd=%u original=%llu "
+            "original_age=%u/%u latest=%llu latest_age=%u/%u",stage,observed,detail.number_known,
+            detail.sequence,detail.ordinal,detail.number,(unsigned long long)detail.refused_serial,
+            detail.refused_serial ? observed-detail.refused_ms : 0,detail.refused_serial ? observed-detail.refused_head_ms : 0,
+            (unsigned long long)detail.cached_serial,detail.cached_serial ? observed-detail.cached_ms : 0,
+            detail.cached_serial ? observed-detail.latest_head_ms : 0);
+    }
+    gi.dprintf("B2_FIRE_GAME why=%s ms=%u frame=%d gunframe=%d state=%d attack=%u latched=%u "
+        "slot=%d armed=%d rearm=%d owned=%d recovering=%d hold=%llu blocked=%d continued=%d "
+        "hold_sample=%llu hold_age=%u packet_sample=%llu packet_hold=%llu packet_attack=%d packet_age=%u/%u%s\n",
+        why,now,level.framenum,ent->client->ps.gunframe,ent->client->weaponstate,
+        (unsigned)ent->client->buttons,(unsigned)ent->client->latched_buttons,(int)b2w_fire.armed_owner.model.slot,
+        b2w_fire.armed,b2w_fire.rearm,b2w_fire.owned,b2w_fire.recovering,(unsigned long long)hold,
+        b2w_fire.hold_blocked,b2w_fire.hold_continued,(unsigned long long)b2w_fire.hold_serial,now-b2w_fire.hold_ms,
+        (unsigned long long)(p?p->pose.serial:0),(unsigned long long)(p?p->hold:0),p?p->attack:0,
+        p?now-p->pose.capture_ms:0,p?now-p->pose.head_ms:0,extra);
+    b2w_game_trace_count_line();
+}
+#define B2W_TRACE_GAME(why, ent, packet) do { \
+    if (B2W_GAME_TRACING) b2w_trace_game((why),(ent),(packet)); \
+} while (0)
 static struct {
     gclient_t *client;
     vec3_t kick, origin;
@@ -150,7 +195,7 @@ static struct {
 static uint64_t b2we_serial, b2wg_cycle;
 static bool b2we_same_packet(const b2w_packet_t *a,const b2w_packet_t *b)
 {
-    return a->game_epoch==b->game_epoch && a->weapon==b->weapon &&
+    return a->game_epoch==b->game_epoch && a->weapon==b->weapon && a->hold==b->hold && a->blocked==b->blocked &&
         a->selection==b->selection && a->selection_ms==b->selection_ms && a->slot==b->slot &&
         b2w_fire_same_pose(&a->pose,&b->pose);
 }
@@ -217,14 +262,21 @@ static bool b2w_fire_recovery(edict_t *ent)
         if (ent->client->ps.gunframe>=b2w_fire_idle[b2w_fire.slot]+1) {
             ent->client->ps.gunframe=b2w_fire_idle[b2w_fire.slot]+1;
             ent->client->weaponstate=WEAPON_READY;
+            if (b2w_fire.hold) B2W_TRACE_GAME("stock-recovery-ready",ent,NULL);
             b2w_fire.recovering=false;
         }
     }
     return true;
 }
 
-static void b2w_fire_cancel(edict_t *ent)
+static void b2w_fire_retire(edict_t *ent, bool wind_down)
 {
+    b2w_fire.gap.hold=0;
+    if (!b2w_fire.keep_hold) {
+        if (B2W_GAME_TRACING) b2w_trace_resume_hold=0;
+        b2w_fire.hold=0;b2w_fire.hold_blocked=b2w_fire.hold_continued=false;
+    }
+    b2w_fire.keep_hold=false;
     b2wn_previous.display_emission=false;
     b2w_fire.packet_valid=b2w_fire.emission=false; b2w_fire.rearm=true;
     if (!b2w_fire.owned || ent!=b2w_fire.player || ent->client!=b2w_fire.client ||
@@ -235,7 +287,7 @@ static void b2w_fire_cancel(edict_t *ent)
     if (b2w_fire.slot==5) b2w_fire.grenade.state=B2WG_INTERRUPTED;
     if (G_CombatObserver(ent)) G_ObserverTrace("weapon.tracked.cancel.before",ent);
     if (ent->client->weaponstate==WEAPON_FIRING) {
-        if (b2w_fire.emitted && ent->health>0 &&
+        if ((b2w_fire.emitted || wind_down) && ent->health>0 &&
             ent->client->ps.gunframe>=0 && ent->client->ps.gunframe<b2w_fire_idle[b2w_fire.slot]+1) {
             b2w_fire.recovering=true;
             b2w_fire.recovery_frame=level.framenum;
@@ -249,6 +301,70 @@ static void b2w_fire_cancel(edict_t *ent)
     b2w_fire.owned=false;
     if (G_CombatObserver(ent)) G_ObserverTrace("weapon.tracked.cancel.after",ent);
 }
+static void b2w_fire_cancel(edict_t *ent)
+{
+    b2w_fire_retire(ent,false);
+}
+
+static bool b2w_fire_gap_owner(edict_t *ent, const b2w_gap_t *gap)
+{
+    const b2we_owner_t *armed=&b2w_fire.armed_owner;
+    return gap && gap->hold && ent && ent==b2w_live_player() && b2w_fire_local(ent) &&
+        b2w_fire.requested && b2w_fire.armed && !b2w_fire.ordinary && !ent->client->newweapon &&
+        ent->client==b2w_fire.hold_client && ent->client->pers.weapon==b2w_fire.hold_weapon &&
+        gap->model.slot==b2w_fire_slot(ent) && gap->model.slot!=5 && gap->model.slot!=10 &&
+        gap->game_epoch==combat.epoch+1 && gap->game_epoch==b2w_fire.armed_game_epoch &&
+        !memcmp(&gap->epochs,&b2w_fire.armed_epochs,sizeof(gap->epochs)) &&
+        gap->handle==armed->handle && gap->hand==armed->aim.hand &&
+        !memcmp(&gap->model,&armed->model,sizeof(gap->model));
+}
+
+static bool b2w_fire_suspend_hold(const b2w_gap_t *gap)
+{
+    edict_t *ent=b2w_live_player();
+    if (!b2w_fire_gap_owner(ent,gap) || b2w_fire.rearm || b2w_fire.gap.hold ||
+        b2w_fire.hold!=gap->hold || b2w_fire.hold_serial!=gap->consumed_serial ||
+        b2w_fire.hold_ms!=gap->consumed_ms || gap->cached_serial<gap->consumed_serial ||
+        (gap->reason==B2W_AGE_CACHED_HEAD && gap->cached_ms-gap->consumed_ms>100) ||
+        b2w_host.milliseconds()-gap->cached_ms>100 ||
+        b2w_fire.hold_blocked || b2w_fire.in_think || b2we_pending.begun) return false;
+    if (gap->reason==B2W_AGE_CACHED_HEAD) B2W_TRACE_GAME("cached-head-suspended",ent,NULL);
+    else if (B2W_GAME_TRACING) {
+        uint32_t now=b2w_host.milliseconds();
+        const char *stage=gap->reason==B2W_AGE_TICK ? "retained-tick" :
+            gap->reason==B2W_AGE_BIND ? "bind" : "command";
+        gi.dprintf("B2_FIRE_GAME why=aged-hold-suspended stage=%s ms=%u hold=%llu seq=%u ordinal=%u cmd=%u "
+            "original=%llu age=%u/%u latest=%llu latest_age=%u/%u\n",stage,now,(unsigned long long)gap->hold,
+            gap->sequence,gap->ordinal,gap->number,(unsigned long long)gap->refused_serial,
+            now-gap->refused_ms,now-gap->refused_head_ms,(unsigned long long)gap->cached_serial,
+            now-gap->cached_ms,now-gap->latest_head_ms);
+        b2w_game_trace_count_line();
+    }
+    b2w_fire_retire(ent,true);
+    ent->client->buttons&=~BUTTON_ATTACK;ent->client->latched_buttons&=~BUTTON_ATTACK;
+    b2w_fire.gap=*gap;
+    return true;
+}
+
+static bool b2w_fire_gap_wait(edict_t *ent, unsigned context)
+{
+    b2w_gap_t witness;
+    if (!b2w_fire.gap.hold)
+        return b2w_fire.hold && !b2w_fire.rearm && b2w_host.aged_hold &&
+            b2w_host.aged_hold(&witness,b2w_fire_suspend_hold);
+    if ((context&B2W_CONTEXT_SUSPENDED) && b2w_fire_gap_owner(ent,&b2w_fire.gap) &&
+        b2w_host.aged_hold && b2w_host.aged_hold(&witness,NULL) && witness.hold==b2w_fire.gap.hold) {
+        ent->client->buttons&=~BUTTON_ATTACK;ent->client->latched_buttons&=~BUTTON_ATTACK;
+        return true;
+    }
+    if (!(context&B2W_CONTEXT_RESUMING) || !b2w_fire_gap_owner(ent,&b2w_fire.gap)) {
+        B2W_TRACE_GAME(b2w_fire.gap.reason==B2W_AGE_CACHED_HEAD ?
+            "cached-head-intent-cancelled":"aged-hold-cancelled",ent,NULL);
+        b2w_fire_cancel(ent);
+    }
+    return false;
+}
+
 static void b2w_fire_reset(void)
 {
     if (b2w_fire_local(b2w_fire.player) && b2w_fire.player->inuse &&
@@ -304,13 +420,112 @@ static bool b2w_fire_death(edict_t *ent, bool command)
     ent->client->latched_buttons=(ent->client->latched_buttons&~BUTTON_ATTACK)|pending;
     return true;
 }
+static bool b2w_fire_hold_matches(edict_t *ent, const b2w_packet_t *p, bool current_successor)
+{
+    return p->hold && p->hold==b2w_fire.hold && !p->selection && !ent->client->newweapon &&
+        ent->client==b2w_fire.hold_client && ent->client->pers.weapon==b2w_fire.hold_weapon &&
+        p->weapon==b2w_fire.armed_owner.model.slot && p->weapon!=5 && p->weapon!=10 &&
+        p->pose.hand==b2w_fire.armed_owner.aim.hand && b2w_fire_armed(p) &&
+        p->pose.serial>=b2w_fire.hold_serial &&
+        (current_successor || (uint32_t)(b2w_host.milliseconds()-b2w_fire.hold_ms)<=100);
+}
+
+static void b2w_fire_obstruct(edict_t *ent, const b2w_packet_t *p)
+{
+    if (!b2w_fire_hold_matches(ent,p,false)) {
+        if (b2w_fire.hold || p->hold) B2W_TRACE_GAME("obstruction-hold-mismatch",ent,p);
+        return;
+    }
+    if (!b2w_fire.hold_blocked) B2W_TRACE_GAME("obstruction-held",ent,p);
+    b2w_fire.hold_serial=p->pose.serial;b2w_fire.hold_ms=p->pose.capture_ms;
+    b2w_fire.keep_hold=b2w_fire.hold_blocked=b2w_fire.hold_continued=true;
+}
+
+// Obstructed commands carry no firing or presentation authority. Already emitted
+// volleys wind down through the existing stock-frame recovery.
+static bool b2w_fire_blocked(edict_t *ent)
+{
+    b2w_packet_t p;
+    if (!b2w_host.blocked || !b2w_host.blocked(&p)) return false;
+    // The last consumed hold can be obstructed before the next command arrives.
+    // The transport keeps that command's original sample time on every read.
+    if (b2w_live_player()==ent && b2w_game_packet(&p,ent) && p.blocked && !p.attack &&
+        p.weapon==b2w_fire_slot(ent)) b2w_fire_obstruct(ent,&p);
+    else if (b2w_fire.hold) B2W_TRACE_GAME("blocked-packet-invalid",ent,&p);
+    b2w_fire_cancel(ent);
+    ent->client->buttons&=~BUTTON_ATTACK;ent->client->latched_buttons&=~BUTTON_ATTACK;
+    return true;
+}
+
+static void b2w_fire_hold_command(edict_t *ent, const b2w_packet_t *p, const b2we_owner_t *owner)
+{
+    bool held=p->attack && (ent->client->buttons&BUTTON_ATTACK) && p->hold && !p->selection &&
+        !ent->client->newweapon && p->weapon!=5 && p->weapon!=10 &&
+        b2w_fire_armed(p) && b2we_binding(owner,&b2w_fire.armed_owner);
+    if (b2w_fire_context()&B2W_CONTEXT_RESUMING) {
+        const b2w_gap_t *gap=&b2w_fire.gap;
+        if (!held || !b2w_fire_gap_owner(ent,gap) || p->hold!=gap->hold ||
+            p->pose.serial<=gap->refused_serial || (int32_t)(owner->number-gap->number)<=0) {
+            B2W_TRACE_GAME(gap->reason==B2W_AGE_CACHED_HEAD ? "cached-head-command-refused":"aged-hold-refused",ent,p);
+            b2w_fire_cancel(ent);
+            return;
+        }
+        b2w_fire.rearm=false;
+        b2w_fire.hold_continued=true;
+        ent->client->latched_buttons&=~BUTTON_ATTACK;
+        B2W_TRACE_GAME(gap->reason==B2W_AGE_CACHED_HEAD ? "cached-head-command-resumed":"aged-hold-resumed",ent,p);
+        b2w_fire.gap.hold=0;
+        if (B2W_GAME_TRACING) b2w_trace_resume_hold=p->hold;
+    } else if (b2w_fire.hold_blocked || b2w_fire.hold_continued) {
+        // The next clear command can outlive the previously consumed sample
+        // while intervening real controller reads maintain this same hold.
+        // Its own pose and owner were validated before entering this function.
+        bool current_successor=held && b2w_fire.hold_continued && !b2w_fire.hold_blocked &&
+            !p->blocked && owner->number==b2w_fire.hold_number+1 &&
+            p->pose.serial>b2w_fire.hold_serial && (int32_t)(p->pose.capture_ms-b2w_fire.hold_ms)>0;
+        if (!held || !b2w_fire_hold_matches(ent,p,current_successor)) {
+            B2W_TRACE_GAME(held?"clear-hold-mismatch":"clear-command-not-held",ent,p);
+            b2w_fire_cancel(ent);
+            return;
+        }
+        if (current_successor && b2w_host.milliseconds()-b2w_fire.hold_ms>100)
+            B2W_TRACE_GAME("current-successor-old-consumed-capture",ent,p);
+        if (b2w_fire.hold_blocked && p->pose.serial==b2w_fire.hold_serial) {
+            // A different command may carry the same sample. It cannot clear the obstruction.
+            ent->client->buttons&=~BUTTON_ATTACK;ent->client->latched_buttons&=~BUTTON_ATTACK;
+            return;
+        }
+        if (b2w_fire.hold_blocked && B2W_GAME_TRACING) {
+            B2W_TRACE_GAME("clear-command-resumed",ent,p);
+            b2w_trace_resume_hold=b2w_fire.hold;
+        }
+        b2w_fire.hold_blocked=false;b2w_fire.rearm=false;
+        // ClientThink just derived an edge from the temporarily suppressed bit.
+        // Leave normal simulation ticks in charge, including the first READY tick.
+        ent->client->latched_buttons&=~BUTTON_ATTACK;
+    }
+    b2w_fire.hold=held && !b2w_fire.rearm ? p->hold : 0;
+    if (b2w_fire.hold) {
+        b2w_fire.hold_client=ent->client;b2w_fire.hold_weapon=ent->client->pers.weapon;
+        b2w_fire.hold_number=owner->number;b2w_fire.hold_serial=p->pose.serial;b2w_fire.hold_ms=p->pose.capture_ms;
+    }
+}
+
 void B2W_WeaponCommand(edict_t *ent)
 {
     if (!b2w_fire_local(ent)) return;
     if (b2w_fire_death(ent,true)) return;
     b2w_fire_transition(ent);
     unsigned context=b2w_fire_context();
+    // B2W_Enter retired the previous command's emission events. Its displayed
+    // shot expires with them, even if both commands used the same aim sample.
+    if ((context&B2W_CONTEXT_NEW_COMMAND) && b2wn_previous.emitted_tracked)
+        b2wn_previous.display_emission=false;
+    if (b2w_fire_gap_wait(ent,context)) return;
     if ((context&B2W_CONTEXT_COMMAND) && !(context&B2W_CONTEXT_NEW_COMMAND)) {
+        if (b2w_fire.hold) B2W_TRACE_GAME("backup-command",ent,NULL);
+        if (b2w_fire.hold_continued) b2w_fire_cancel(ent);
+        b2w_fire.hold=0;
         // Recovered movement cannot retire or rearm a live firing cycle.
         // Keep the last new command's held state without manufacturing a
         // fresh edge on the next command or invoking Think_Weapon here.
@@ -321,10 +536,22 @@ void B2W_WeaponCommand(edict_t *ent)
         return;
     }
     if (b2w_fire.ordinary) return;
+    if (b2w_fire.requested && b2w_fire_blocked(ent)) return;
     bool held=((ent->client->buttons|ent->client->latched_buttons)&BUTTON_ATTACK)!=0;
     b2w_packet_t p; b2we_owner_t owner;
-    bool valid=b2w_fire.requested && b2w_fire_packet(ent,&p) && b2we_owner(ent,&p,&owner);
-    if ((valid && (!b2w_fire_armed(&p) || !b2we_binding(&owner,&b2w_fire.armed_owner))) || (b2w_fire.owned && (!valid || !b2w_fire_same_cycle(&p)))) b2w_fire_cancel(ent);
+    bool packet_valid=b2w_fire.requested && b2w_fire_packet(ent,&p);
+    bool valid=packet_valid && b2we_owner(ent,&p,&owner);
+    if (!valid && b2w_fire_gap_wait(ent,context)) return;
+    if ((valid && (!b2w_fire_armed(&p) || !b2we_binding(&owner,&b2w_fire.armed_owner))) || (b2w_fire.owned && (!valid || !b2w_fire_same_cycle(&p)))) {
+        if (b2w_fire.hold || b2w_fire.owned)
+            B2W_TRACE_GAME(!packet_valid?"command-packet":!valid?"command-owner":"command-binding-or-cycle",ent,packet_valid?&p:NULL);
+        b2w_fire_cancel(ent);
+    }
+    if (!valid && (b2w_fire.hold || b2w_fire.gap.hold)) {
+        B2W_TRACE_GAME(packet_valid?"command-owner":"command-packet",ent,packet_valid?&p:NULL);
+        b2w_fire_cancel(ent);
+    }
+    if (valid && (context&B2W_CONTEXT_NEW_COMMAND)) b2w_fire_hold_command(ent,&p,&owner);
     // Only a real new command can release retirement/rearm, never a cleared cache.
     if ((b2w_fire_context()&B2W_CONTEXT_NEW_COMMAND) && !held && !b2w_fire.owned &&
         (!b2w_fire.requested || (valid && !p.attack))) {
@@ -347,15 +574,31 @@ bool B2W_WeaponBegin(edict_t *ent)
     if ((context&B2W_CONTEXT_COMMAND) && !(context&B2W_CONTEXT_NEW_COMMAND) && B2W_WeaponTracked(ent)) return false;
     // Recovery also applies when switching to keyboard/mouse. A mode change
     // cannot turn a retired tracked shot into an immediately ready weapon.
-    if (b2w_fire_recovery(ent)) return false;
+    bool waiting=b2w_fire_gap_wait(ent,context);
+    if (b2w_fire_recovery(ent) || waiting) return false;
     b2w_fire_transition(ent); b2w_fire.cancel=false; b2w_fire.emission=false;
     b2w_fire.in_think=true; b2w_fire.packet_valid=false;
     if (b2w_fire.ordinary || !B2W_WeaponTracked(ent)) return true;
+    if (b2w_fire.requested && b2w_fire_blocked(ent)) { b2w_fire.in_think=false;return false; }
     b2w_packet_t p; b2we_owner_t owner;
-    bool valid=b2w_fire.requested && b2w_fire_packet(ent,&p) && b2we_owner(ent,&p,&owner);
+    bool packet_valid=b2w_fire.requested && b2w_fire_packet(ent,&p);
+    bool valid=packet_valid && b2we_owner(ent,&p,&owner);
+    if (!valid) {
+        b2w_fire.in_think=false;
+        if (b2w_fire_gap_wait(ent,context)) return false;
+        b2w_fire.in_think=true;
+    }
+    if (valid && b2w_fire.hold_blocked && b2w_fire_hold_matches(ent,&p,false) &&
+        b2we_binding(&owner,&b2w_fire.armed_owner)) {
+        ent->client->buttons&=~BUTTON_ATTACK;ent->client->latched_buttons&=~BUTTON_ATTACK;
+        b2w_fire.in_think=false;return false;
+    }
     if (!valid || b2w_fire.rearm || !b2w_fire_armed(&p) ||
         !b2we_binding(&owner,&b2w_fire.armed_owner) ||
         (b2w_fire.owned && (!b2w_fire_same_cycle(&p) || !b2we_binding(&owner,&b2w_fire.cycle_owner)))) {
+        if (b2w_fire.hold || b2w_fire.owned)
+            B2W_TRACE_GAME(!packet_valid?"tick-packet":!valid?"tick-owner":
+                b2w_fire.rearm?"tick-rearm":"tick-binding-or-cycle",ent,packet_valid?&p:NULL);
         b2w_fire_cancel(ent);
         ent->client->buttons&=~BUTTON_ATTACK; ent->client->latched_buttons&=~BUTTON_ATTACK;
         if (ent->health<1 || (b2w_fire.owned && b2w_fire.emitted && b2w_fire_delayed())) return true;
@@ -393,21 +636,21 @@ static void b2w_fire_rotate(const vec3_t value, const vec3_t f, const vec3_t r, 
     float x=DotProduct(value,f),y=DotProduct(value,r),z=DotProduct(value,u);
     for (unsigned i=0;i<3;i++) out[i]=x*pose->forward[i]+y*pose->right[i]+z*pose->up[i];
 }
-static bool b2wn_prepare(edict_t *ent, const b2we_owner_t *owner,
+static b2w_muzzle_t b2wn_prepare(edict_t *ent, const b2we_owner_t *owner,
     float start[3], float forward[3], float anchor[3])
 {
     b2wn_state_t state;b2wn_pose_t sample={0};
-    if (!b2wn_state(ent,true,&state)) return false;
+    if (!b2wn_state(ent,true,&state)) return B2W_MUZZLE_INVALID;
     if (state.slot==0 || state.slot==6 || state.slot==7 || state.slot==8 || state.slot==9) {
         const b2wn_state_t *aim=&b2wn_previous.aim;
         if (!b2wn_previous.aim_prepared || !b2w_fire.in_think ||
             aim->epoch!=state.epoch || aim->frame!=state.frame || aim->slot!=state.slot ||
-            aim->gunindex!=state.gunindex || aim->hand!=state.hand) return false;
+            aim->gunindex!=state.gunindex || aim->hand!=state.hand) return B2W_MUZZLE_INVALID;
         state.model_frame=aim->model_frame;state.idle=aim->idle;
         VectorCopy(aim->origin,state.origin);VectorCopy(aim->angles,state.angles);
         VectorCopy(aim->recoil,state.recoil);
     }
-    if (!b2w_host.nominal(&state,owner,&sample)) return false;
+    if (!b2w_host.nominal(&state,owner,&sample)) return B2W_MUZZLE_INVALID;
     vec3_t ref,body_f,body_r,body_u,angles,stock_f,stock_r,stock_u,out,delta={0},base,offset;
     VectorCopy(ent->client->v_angle,ref);
     // Machinegun already put its new kick into stock forward. The target
@@ -424,7 +667,8 @@ static bool b2wn_prepare(edict_t *ent, const b2we_owner_t *owner,
         VectorAdd(sample.pose.origin,out,sample.pose.origin);
     }
     vec3_t corrected;
-    if (!b2wn_clip(ent,sample.pose.origin,corrected)) return false;
+    b2w_muzzle_t result=b2wn_clip_sample(ent,sample.pose.origin,corrected,owner?&owner->packet:NULL,true);
+    if (result!=B2W_MUZZLE_CLEAR) return result;
     for (unsigned i=0;i<3;i++) anchor[i]=sample.anchor[i]+corrected[i]-sample.pose.origin[i];
     VectorCopy(corrected,start);
     VectorCopy(body_f,b2w_fire.body_forward);VectorCopy(body_r,b2w_fire.body_right);VectorCopy(body_u,b2w_fire.body_up);
@@ -437,14 +681,14 @@ static bool b2wn_prepare(edict_t *ent, const b2we_owner_t *owner,
     b2w_fire_rotate(forward,body_f,body_r,body_u,&sample.pose,out);VectorCopy(out,forward);
     b2wn_previous.pending=state;b2wn_previous.pending_tracked=owner!=NULL;
     if (owner) b2wn_previous.pending_owner=owner->packet;
-    b2wn_previous.prepared=true;return true;
+    b2wn_previous.prepared=true;return B2W_MUZZLE_CLEAR;
 }
 bool B2W_WeaponMuzzle(edict_t *ent, float start[3], float forward[3])
 {
     b2wn_previous.prepared=false;
     if (!B2W_WeaponTracked(ent)) {
         if (!B2W_WeaponAligned(ent)) return true;
-        vec3_t anchor;return b2wn_prepare(ent,NULL,start,forward,anchor);
+        vec3_t anchor;return b2wn_prepare(ent,NULL,start,forward,anchor)==B2W_MUZZLE_CLEAR;
     }
     b2w_packet_t p; b2we_owner_t owner,checked;vec3_t preview;
     if (!b2we_pending.begun) memset(&b2we_pending,0,sizeof(b2we_pending));
@@ -453,20 +697,31 @@ bool B2W_WeaponMuzzle(edict_t *ent, float start[3], float forward[3])
         VectorCopy(ent->client->v_angle,b2w_fire.command_angles); }
     if (!valid || b2we_pending.begun || b2we_serial==UINT64_MAX ||
         !b2we_owner(ent,&p,&owner) || !b2we_binding(&owner,&b2w_fire.cycle_owner) || !b2w_fire.packet_valid || !b2w_fire_same_pose(&p.pose,&b2w_fire.packet.pose) ||
-        (b2w_fire.slot==5 && b2w_fire.emitted) || !b2w_preview(&b2w_fire.packet,preview) ||
-        !b2w_fire_packet(ent,&p) || !b2w_fire_same_cycle(&p) ||
+        (b2w_fire.slot==5 && b2w_fire.emitted)) {
+        B2W_TRACE_GAME(valid?"emission-owner-or-state":"emission-packet-or-cycle",ent,valid?&p:NULL);
+        goto refuse;
+    }
+    b2w_muzzle_t result=b2w_preview(&b2w_fire.packet,preview);
+    if (!b2w_fire_packet(ent,&p) || !b2w_fire_same_cycle(&p) ||
         !b2w_fire_same_pose(&p.pose,&b2w_fire.packet.pose) ||
         !b2we_owner(ent,&p,&checked) || memcmp(&owner,&checked,sizeof(owner))) {
-        b2w_fire.cancel=true;
-        if (!b2w_fire.in_think) b2w_fire_cancel(ent);
-        return false;
+        B2W_TRACE_GAME("emission-preview-owner-changed",ent,&owner.packet);
+        goto refuse;
     }
     vec3_t anchor;
-    if (!b2wn_prepare(ent,&owner,start,forward,anchor) || !b2w_fire_packet(ent,&p) ||
-        !b2w_fire_same_cycle(&p) || !b2we_owner(ent,&p,&checked) || memcmp(&owner,&checked,sizeof(owner))) {
-        b2wn_previous.prepared=false;b2w_fire.cancel=true;
-        if (!b2w_fire.in_think) b2w_fire_cancel(ent);
-        return false;
+    if (result==B2W_MUZZLE_CLEAR) {
+        result=b2wn_prepare(ent,&owner,start,forward,anchor);
+        if (!b2w_fire_packet(ent,&p) || !b2w_fire_same_cycle(&p) ||
+            !b2we_owner(ent,&p,&checked) || memcmp(&owner,&checked,sizeof(owner))) {
+            B2W_TRACE_GAME("emission-final-owner-changed",ent,&owner.packet);
+            goto refuse;
+        }
+    }
+    if (result!=B2W_MUZZLE_CLEAR) {
+        B2W_TRACE_GAME(result==B2W_MUZZLE_OBSTRUCTED?"emission-obstructed":"emission-invalid",ent,&p);
+        if (result==B2W_MUZZLE_OBSTRUCTED && p.attack && (ent->client->buttons&BUTTON_ATTACK))
+            b2w_fire_obstruct(ent,&p);
+        goto refuse;
     }
     b2we_pending.player=ent;b2we_pending.client=ent->client;b2we_pending.prepared=true;
     b2we_event_t *e=&b2we_pending.event;
@@ -475,6 +730,10 @@ bool B2W_WeaponMuzzle(edict_t *ent, float start[3], float forward[3])
     VectorCopy(start,e->corrected);VectorCopy(forward,e->direction);VectorCopy(anchor,e->anchor);
     VectorCopy(b2w_fire.command_angles,e->body_angles);
     return true;
+refuse:
+    b2wn_previous.prepared=false;b2w_fire.cancel=true;
+    if (!b2w_fire.in_think) b2w_fire_cancel(ent);
+    return false;
 }
 void B2W_WeaponGrenadeEmission(edict_t *ent, bool detonated)
 {
@@ -522,9 +781,14 @@ void B2W_WeaponEmissionEnd(edict_t *ent)
     // never reach this boundary; one SSG/chaingun call produces one event.
     // Owner validation must see the prior completed presentation until this
     // event is accepted; publishing its pose earlier would reject its own owner.
-    if (b2w_host.emitted(&event) && display) {
+    bool accepted=b2w_host.emitted(&event);
+    if (accepted && display) {
         b2wn_previous.emitted=display_state;b2wn_previous.display_emission=true;
         b2wn_previous.emitted_owner=display_owner;b2wn_previous.emitted_tracked=display_tracked;
+    }
+    if (B2W_GAME_TRACING && b2w_trace_resume_hold && event.owner.packet.hold==b2w_trace_resume_hold) {
+        B2W_TRACE_GAME(accepted?"first-resumed-emission":"first-resumed-emission-unrecorded",ent,&event.owner.packet);
+        b2w_trace_resume_hold=0;
     }
 }
 void B2W_WeaponBasis(edict_t *ent, float forward[3], float right[3], float up[3])
@@ -555,8 +819,11 @@ void B2W_WeaponBeforeChange(edict_t *ent)
 void B2W_WeaponChanged(edict_t *ent)
 {
     if (!b2w_fire_local(ent)) return;
+    if (b2w_fire.hold || b2w_fire.owned) B2W_TRACE_GAME("weapon-changed",ent,NULL);
     b2wn_previous.display_emission=false;
-    if (b2w_fire.owned) b2w_fire.rearm=true;
+    if (b2w_fire.hold || b2w_fire.owned) b2w_fire.rearm=true;
+    b2w_fire.gap.hold=0;
+    b2w_fire.hold=0;b2w_fire.hold_continued=b2w_fire.hold_blocked=b2w_fire.keep_hold=false;
     b2w_fire.owned=b2w_fire.ordinary=b2w_fire.packet_valid=b2w_fire.recovering=false;
 }
 #pragma pop_macro("world")

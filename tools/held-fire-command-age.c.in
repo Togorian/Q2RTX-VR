@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Togorian, to the extent of rights held in project additions.
+// Injected render times, independent 100 ms game ticks, one loopback client.
+#define REFERENCE_B_B2 1
+#define q_unused
+#define Q_assert assert
+#define q_unlikely(a) (a)
+#define Com_WPrintf(...) assert(false)
+#define Cvar_ClampInteger(c,lo,hi) assert((c)->integer>=(lo) && (c)->integer<=(hi))
+#define Cvar_Set(k,v) assert(false)
+typedef unsigned char byte;
+typedef struct {int16_t angles[3],forwardmove,sidemove,upmove; byte buttons,msec,impulse,lightlevel;} usercmd_t;
+static const usercmd_t nullUserCmd;
+enum { CM_ANGLE1=1,CM_ANGLE2=2,CM_ANGLE3=4,CM_FORWARD=8,CM_SIDE=16,CM_UP=32,CM_BUTTONS=64,CM_IMPULSE=128,
+    clc_move_batched=11,clc_move_nodelta=10,SVCMD_BITS=5,SVCMD_MASK=31,CMD_MASK=127,
+    MAX_PACKET_FRAMES=4,MAX_PACKET_USERCMDS=32,MAX_LOOPBACK=4,NS_CLIENT=0,NS_SERVER=1,cs_spawned,FF_CLIENTPRED=1 };
+typedef struct {int cmdNumber,sent,rcvd;} client_history_t;
+typedef struct chan_s {
+    int outgoing_sequence,incoming_sequence,dropped;
+    bool reliable_ack_pending;
+    struct {int cursize;} message;
+    size_t (*Transmit)(struct chan_s*,size_t,const byte*,unsigned);
+} chan_t;
+static struct {chan_t netchan;unsigned realtime;} net_cls;
+static struct {int cmdNumber,lastTransmitCmdNumber,lastTransmitCmdNumberReal,lastTransmitTime,lightlevel;
+    bool sendPacketNow;
+    struct {bool valid;int number;} frame;
+    client_history_t history[128];usercmd_t cmds[128];} net_cl;
+static struct {int integer;} packets={30},dups={1},nodelta={1},drop={0};
+#define cl_maxpackets (&packets)
+#define cl_packetdup (&dups)
+#define cl_nodelta (&nodelta)
+#define net_dropsim (&drop)
+#define B2RM_BeginPacket(a) ((void)0)
+#define B2TP_BeginPacket(a) ((void)0)
+#define B2RM_Bind(a,b,c,d,e) ((void)0)
+#define B2TP_Bind(a,b,c,d,e) ((void)0)
+static unsigned P_FRAMES;
+static byte payload[2048],msg_read_buffer[2048];
+typedef struct {byte *data;unsigned cursize,readcount,bits_buf,bits_left,capacity;} msg_t;
+static msg_t msg_write,msg_read;
+static void SZ_Init(msg_t *m,byte *data,unsigned capacity) { *m=(msg_t){.data=data,.capacity=capacity}; }
+static void SZ_Clear(msg_t *m) {m->cursize=0;}
+static void MSG_BeginWriting(void) {SZ_Init(&msg_write,payload,sizeof(payload));msg_write.bits_left=32;}
+static byte *SZ_GetSpace(msg_t *m,unsigned n)
+{ assert(n<=m->capacity-m->cursize);byte *p=m->data+m->cursize;m->cursize+=n;return p;}
+static void MSG_WriteByte(int x) {*SZ_GetSpace(&msg_write,1)=(byte)x;}
+static void MSG_WriteLong(int x) {memcpy(SZ_GetSpace(&msg_write,4),&x,4);}
+static int MSG_ReadByte(void) {assert(msg_read.readcount<msg_read.cursize);return msg_read.data[msg_read.readcount++];}
+static int MSG_ReadLong(void) {int x;assert(msg_read.readcount+4<=msg_read.cursize);
+    memcpy(&x,msg_read.data+msg_read.readcount,4);msg_read.readcount+=4;return x;}
+/* MSG_FUNCTIONS */
+/* KEY */
+typedef int netsrc_t;
+typedef struct {int unused;} netadr_t;
+typedef struct {byte data[2048];size_t datalen;} loopmsg_t;
+typedef struct {unsigned send,get;loopmsg_t msgs[MAX_LOOPBACK];} loopback_t;
+static loopback_t loopbacks[2];
+static netadr_t net_from;
+static size_t net_rate_rcvd,net_rate_sent;
+#define NET_LogPacket(...) ((void)0)
+/* LOOP_FUNCTIONS */
+// The netchannel header is represented by its sequence, with no loss or fragmentation.
+static size_t transmit(chan_t *ch,size_t size,const byte *data,unsigned copies)
+{
+    byte framed[2048];assert(copies==1 && size+4<=sizeof(framed));
+    memcpy(framed,&ch->outgoing_sequence,4);memcpy(framed+4,data,size);ch->outgoing_sequence++;
+    assert(NET_SendLoopPacket(NS_CLIENT,framed,size+4,&net_from));return size+4;
+}
+#define cl net_cl
+#define cls net_cls
+/* SEND_FUNCTIONS */
+#undef cl
+#undef cls
+static struct {chan_t netchan; int state,frameflags;usercmd_t lastcmd;} local_client,*sv_client=&local_client;
+static bool moveIssued;
+#define SV_DropClient(a,b) assert(false)
+#define SV_SetLastFrame(a) ((void)0)
+static unsigned scenario_origin=3000,fail_at,next_due,tick_count;
+static bool tick_case,immediate,multiple,aged_command,aged_tick,followed_by_fresh;
+static bool deadline;
+static int post_step;
+static const char *scenario;
+static bool partial_ssg,partial_chain,cut_completed;
+static bool resumption_expected,awaiting_emission;
+static unsigned boundary_events,boundary_charges;
+static int boundary_ammo;
+static unsigned expected_emission_due;
+static struct {uint32_t number,capture,head; b2w_command_t key;} originals[128];
+static void cannot_emit(void)
+{
+    b2we_owner_t o;
+    b2wp_record_t r;
+    b2we_event_t e;
+    assert(!B2WE_Owner(&o) && !B2WP_CurrentAt(&r,now) && !B2WE_NextAt(0,&e,now));
+}
+static void boundary(void)
+{
+    boundary_events=events;boundary_charges=charges;boundary_ammo=player.pers.inventory[1];
+    int frame=player.ps.gunframe;
+    unsigned wind_down=(partial_chain ? 33 : 19)-frame;
+    if (partial_chain && frame<=14) wind_down-=17; // Stock chaingun frame 14 jumps to 32.
+    expected_emission_due=next_due+100*(wind_down+(tick_case?1:0));
+    awaiting_emission=true;
+    cannot_emit();
+}
+static void SV_ClientThink(usercmd_t *cmd,bool fresh,unsigned ordinal)
+{
+    assert(fresh);
+    b2w_command_t wire=B2W_Command(cmd,cmd->lightlevel);
+    unsigned sequence=sv_client->netchan.incoming_sequence;
+    uint32_t cmd_number=net_cl.history[(sequence-1)&CMD_MASK].cmdNumber+ordinal+1;
+    unsigned index=cmd_number&CMD_MASK;
+    assert(originals[index].number==cmd_number && b2w_command_equal(&originals[index].key,&wire,true));
+    uint32_t capture_age=now-originals[index].capture,head_age=now-originals[index].head;
+    b2w_command_t recorded_wire=wire;
+    uint32_t hold_age=now-b2w_fire.hold_ms;
+    unsigned first_clear=multiple?2:1;
+    bool expected_old=!immediate && !tick_case && now==fail_at && ordinal<first_clear;
+    bool successor=post_step && now==scenario_origin+102+post_step;
+    if (successor) {
+        assert(cmd_number==12 && ordinal==0 && b2w_fire.hold_continued && !b2w_fire.gap.hold);
+        if (!strcmp(scenario,"post-skipped") || !strcmp(scenario,"post-repeated")) {
+            // Feed a freshly finalised packet with the wrong logical number through the real bind.
+            uint32_t wrong=cmd_number+(!strcmp(scenario,"post-skipped")?1u:-1u);
+            B2W_Finalise(wrong,&wire,now);B2W_Bind(sequence,ordinal,wrong,&wire,now);
+        }
+        if (!strcmp(scenario,"post-missing")) B2W_BeginPacket(sequence);
+    }
+    if (expected_old && !strcmp(scenario,"changed-wire")) wire.side++;
+    bool suppress=B2W_Enter(sequence,ordinal,&wire,true,now);
+    bool crossed=expected_old && !strcmp(scenario,"readback-crosses");
+    if (crossed) {
+        assert(head_age==100 && !suppress);
+        now++;head_age++;capture_age++; // Server admitted the wire before the game read its pose.
+    }
+    if (successor && !strcmp(scenario,"post-stale-pose")) {
+        assert(!suppress && head_age==98);
+        now+=3;head_age+=3;capture_age+=3;
+    }
+    if (suppress) wire.buttons&=~BUTTON_ATTACK;
+    b2w_packet_t admitted;bool current_pose=current(&admitted);
+    if (expected_old) {
+        if (crossed) assert(hold_age==102 && capture_age==71 && head_age==101);
+        else if (!multiple) assert(hold_age==102 && capture_age==70 && head_age==103);
+        else assert(head_age>100);
+        assert(recorded_wire.buttons&BUTTON_ATTACK);
+        assert((suppress || crossed) && !current_pose);
+        if (!ordinal) boundary(); else cannot_emit();
+    }
+    int relative=(int)(now-scenario_origin);
+    if (relative>=0 && relative<=110)
+        printf("WIRE t=%d seq=%d ordinal=%u cmd=%u capture/head=%u/%u prior_hold_age=%u admitted=%d attack=%d\n",
+            relative,sequence,ordinal,cmd_number,capture_age,head_age,hold_age,current_pose,!!(wire.buttons&BUTTON_ATTACK));
+    bool model_changed=expected_old && !strcmp(scenario,"model-change-at-game-read");
+    if (model_changed) {
+        b2w_gap_t candidate;
+        assert(B2W_AgedHoldAt(&candidate,now) && candidate.model.generation==key.generation);
+        key.generation++;
+    }
+    if (successor) {
+        if (!strcmp(scenario,"post-actor")) game.clients=NULL;
+        if (!strcmp(scenario,"post-switch")) player.newweapon=items+4;
+        if (resumption_expected) {
+            b2we_owner_t owner;
+            assert(!suppress && current_pose && B2WE_Owner(&owner) && owner.number==12);
+            assert(!b2w_fire.rearm && !b2w_fire.hold_blocked && admitted.hold==b2w_fire.hold);
+            assert(b2w_fire.hold_ms==scenario_origin+67 && admitted.pose.capture_ms==scenario_origin+102);
+            assert(hold_age==35+post_step && head_age==32+post_step && admitted.attack && !admitted.blocked);
+        }
+        if (!strcmp(scenario,"post-stale-pose") || !strcmp(scenario,"post-stale-input") ||
+            !strcmp(scenario,"post-missing") || !strcmp(scenario,"post-blocked")) assert(!current_pose);
+        printf("POST-RECOVERY t=%u cmd=%u old_game_capture_age=%u capture/head=%u/%u admitted=%d\n",
+               now-scenario_origin,cmd_number,hold_age,capture_age,head_age,current_pose);
+    }
+    enter_game_command(entities+1,&wire,events==0);
+    if (successor) {
+        game.clients=&player;player.newweapon=NULL;
+        assert(!(player.latched_buttons&BUTTON_ATTACK) && events==boundary_events && charges==boundary_charges);
+        if (!resumption_expected) assert(!(player.buttons&BUTTON_ATTACK));
+    }
+    if (model_changed) {
+        assert(!b2w_transport.gap.owner.hold && !b2w_fire.gap.hold && b2w_fire.rearm);
+        key.generation--;
+    }
+    if (expected_old) {
+        assert(!(player.buttons&BUTTON_ATTACK) && !(player.latched_buttons&BUTTON_ATTACK));
+        assert(events==boundary_events && charges==boundary_charges);
+        aged_command=true;
+    }
+    bool cross_frame=!strcmp(scenario,"readback-crosses");
+    if (aged_command && now==fail_at+(cross_frame?1:0) && ordinal==first_clear) {
+        if (resumption_expected) {
+            b2we_owner_t o;
+            assert(current_pose && !suppress && head_age==(cross_frame?71:70));
+            assert(B2WE_Owner(&o) && o.number==cmd_number && o.ordinal==ordinal);
+        }
+        assert(!(player.latched_buttons&BUTTON_ATTACK) && events==boundary_events);
+        followed_by_fresh=true;
+    }
+    B2W_Leave();
+    if (expected_old && !strcmp(scenario,"replayed-ordinal")) {
+        wire=recorded_wire; // Exact replay of the original on-wire command, including Attack.
+        assert(B2W_Enter(sv_client->netchan.incoming_sequence,ordinal,&wire,true,now));
+        cannot_emit();wire.buttons&=~BUTTON_ATTACK;
+        enter_game_command(entities+1,&wire,false);B2W_Leave();
+    }
+}
+/* RECV_FUNCTION */
+static void dispatch_loopback(void)
+{
+    moveIssued=false;sv_client->netchan.incoming_sequence=MSG_ReadLong();
+    SV_NewClientExecuteMove(MSG_ReadByte());
+}
+
+static void frame(int relative,int elapsed,bool physical)
+{
+    now=scenario_origin+relative;
+    if (now==fail_at && !strcmp(scenario,"profile-change")) fixture_action_generation++;
+    if (now==fail_at && !strcmp(scenario,"focus-loss")) b2_client.ui_interrupted=true;
+    if (b2_controller_sample.serial) {
+        bool input_expired=!strcmp(scenario,"post-stale-input") && relative==102+post_step;
+        assert(b2c_sample_valid(&b2_controller_sample,now)!=input_expired);
+        B2W_PreServerFrame();
+        if (B2W_Context()&B2W_CONTEXT_SUSPENDED) {
+            assert(now>fail_at && b2w_transport.gap.owner.reason!=B2W_AGE_CACHED_HEAD);
+        }
+    }
+    if (now==fail_at) printf("PRE-SERVER t=%d cached capture/head=%u/%u eligible=%d suspended=%d\n",
+        relative,now-b2_controller_sample.capture_ms,now-b2_controller_sample.head_ms,
+        b2c_sample_valid(&b2_controller_sample,now),!!(B2W_Context()&B2W_CONTEXT_SUSPENDED));
+    if (now==fail_at && !strcmp(scenario,"changed-actor")) game.clients=NULL;
+    if (now==fail_at && !strcmp(scenario,"weapon-switch")) player.newweapon=items+4;
+    NET_GetLoopPackets(NS_SERVER,dispatch_loopback);
+    game.clients=&player;
+    fixture_action_generation=epochs.action;b2_client.ui_interrupted=false;
+    player.newweapon=NULL;
+    if (now>=next_due) {
+        assert(now-next_due<100);
+        if (!immediate && tick_case && now==fail_at) {
+            const b2w_packet_t *last=&b2w_transport.last;b2w_packet_t p;
+            assert(b2w_transport.last_valid && b2w_fire.owned && !player.weapon_thunk && (player.buttons&BUTTON_ATTACK));
+            assert(now-last->pose.capture_ms==65 && now-last->pose.head_ms==101 && !current(&p));
+            printf("TICK t=%d last capture/head=%u/%u hold_age=%u\n",relative,now-last->pose.capture_ms,
+                   now-last->pose.head_ms,now-b2w_fire.hold_ms);
+            boundary();
+        }
+        bool ready=player.weaponstate==WEAPON_READY;
+        unsigned previous_events=events;
+        int previous_frame=player.ps.gunframe;
+        if (partial_chain && relative==0) {
+            assert(previous_frame==15);
+            block_after_events=(int)events+2;
+        }
+        tick();next_due+=100;tick_count++;
+        if (partial_chain && relative==0) {
+            assert(events==previous_events+2 && bullets==events && b2w_fire.recovering);
+            cut_completed=true;block_after_events=-1;
+        }
+        if (!immediate && tick_case && now==fail_at) {
+            assert(!(player.buttons&BUTTON_ATTACK) && !(player.latched_buttons&BUTTON_ATTACK));
+            assert(events==boundary_events && charges==boundary_charges);aged_tick=true;
+        }
+        if (awaiting_emission) {
+            if (events!=previous_events) {
+                unsigned cost=partial_chain?1:2;
+                assert(ready && resumption_expected && events==boundary_events+cost &&
+                       charges==boundary_charges+1 && flashes==charges && noises==charges &&
+                       player.pers.inventory[1]==boundary_ammo-(int)cost);
+                assert(next_due-100==expected_emission_due && now>=expected_emission_due &&
+                       now-expected_emission_due<(unsigned)elapsed);
+                printf("FIRST-EMISSION t=%d tick=%u frame=%d events=%u charges=%u ammo=%d\n",
+                       relative,tick_count,previous_frame,events,charges,player.pers.inventory[1]);
+                awaiting_emission=false;
+            } else if (resumption_expected && ready) {
+                check(false,"fresh held input fired on the first stock READY tick",__LINE__);
+            } else if (!immediate && tick_case && now==fail_at) {
+                assert(player.ps.gunframe==previous_frame);
+            } else if (!ready && player.weaponstate==WEAPON_FIRING) {
+                assert(player.ps.gunframe==previous_frame+1 || (partial_chain && previous_frame==14 && player.ps.gunframe==32));
+            }
+        }
+    }
+    if (partial_ssg && relative==0) {
+        assert(volleys==1 && events==1 && charges==1 && player.pers.inventory[1]==98);
+        cut_completed=true;block_after_events=-1;
+    }
+    unsigned head_lag=relative==0 ? 36 : relative==32 ? 33 : multiple && relative==30 ? 35 : (unsigned)elapsed;
+    // The head for each of these controller reads was acquired 3 ms into the previous render.
+    if (post_step && relative==102) head_lag=32;
+    if (post_step && relative==102+post_step) head_lag=(unsigned)post_step-3;
+    if (!strcmp(scenario,"post-stale-input") && relative==102+post_step) head_lag=30;
+    if (!strcmp(scenario,"readback-crosses") && relative==32) head_lag=30;
+    fixture_head_ms=now-head_lag;
+    if (relative==67 && !strcmp(scenario,"changed-binding")) binding++;
+    if (relative==67 && !strcmp(scenario,"changed-world")) {epochs.world++;b2_client.world_epoch=epochs.world;combat.epoch++;}
+    if (relative==67 && !strcmp(scenario,"changed-hand")) {hand=1-hand;fixture_dominant.integer=hand;}
+    if (!strcmp(scenario,"release") && relative>=67) physical=false;
+    bool obstructed=relative>=102 && !strcmp(scenario,"post-blocked");
+    publication(obstructed?SOLID:FREE,physical);
+    usercmd_t cmd={.buttons=(byte)(engine_buttons()|128),.msec=(byte)elapsed,
+        .forwardmove=71,.sidemove=-26,.upmove=200};
+    net_cl.cmds[++net_cl.cmdNumber&CMD_MASK]=cmd;
+    b2w_command_t key=B2W_Command(&cmd,0);
+    unsigned idx=net_cl.cmdNumber&CMD_MASK;
+    originals[idx].number=net_cl.cmdNumber;originals[idx].capture=now;originals[idx].head=fixture_head_ms;
+    originals[idx].key=key;
+    B2W_Finalise(net_cl.cmdNumber,&key,now);
+    net_cls.realtime=now;
+    unsigned before=P_FRAMES;
+    if (multiple && relative==96) net_cl.sendPacketNow=true;
+    CL_SendBatchedCmd();
+    net_cl.sendPacketNow=false;
+    if (multiple && relative==0) packets.integer=10;
+    if (multiple && relative==96) packets.integer=30;
+    if (relative>=0 && relative<=110) printf("SEND t=%d cmd=%d sent=%d\n",relative,net_cl.cmdNumber,P_FRAMES!=before);
+    if (relative==32) assert((P_FRAMES!=before)==immediate);
+    if (deadline && relative==32) packets.integer=10;
+    if (deadline && relative==100) packets.integer=30;
+}
+
+int main(int argc,char **argv)
+{
+    assert(argc==3);
+    scenario=argv[1];
+    if (!strncmp(scenario,"post-",5))
+        post_step=!strcmp(scenario,"post-100")?65:!strcmp(scenario,"post-stale-input")?101:66;
+    deadline=!strncmp(scenario,"tick-limit-",11);
+    multiple=!strcmp(scenario,"two-aged");
+    tick_case=!strncmp(scenario,"tick",4);immediate=strstr(scenario,"immediate")!=NULL;
+    partial_ssg=!strcmp(scenario,"partial-ssg");partial_chain=!strcmp(scenario,"partial-chain");
+    resumption_expected=!strcmp(scenario,"command") || !strcmp(scenario,"tick") ||
+        !strcmp(scenario,"tick-limit-100") || !strcmp(scenario,"readback-crosses") ||
+        !strcmp(scenario,"post-100") || !strcmp(scenario,"post-101") ||
+        partial_ssg || partial_chain || immediate || multiple;
+    fixture_trace_switch.integer=atoi(argv[2]);
+    cvar_t game_trace_switch={.value=(float)fixture_trace_switch.integer};b2_game_fire_trace=&game_trace_switch;
+    initialise(partial_chain ? 4 : 2);
+    if (partial_ssg) {animated_only=true;block_after_events=1;}
+    packets.integer=immediate?0:30;
+    net_cls.netchan.outgoing_sequence=2;net_cls.netchan.Transmit=transmit;
+    local_client.state=cs_spawned;
+    next_due=scenario_origin+(partial_chain ? -1200 : tick_case ? -235 : -200);
+    fail_at=scenario_origin+(multiple?132:tick_case?65:102);
+    for (int t=partial_chain ? -1260 : -280;t<=0;t+=35)
+        frame(t,35,t>=(partial_chain ? -1050 : tick_case ? -105 : -35));
+    int endpoint=multiple?132:tick_case?100:102;
+    if (multiple) {
+        frame(30,30,true);frame(62,32,true);frame(96,34,true);frame(132,36,true);
+    } else {
+        frame(32,32,true);frame(tick_case?65:67,tick_case?33:35,true);frame(endpoint,35,true);
+        if (deadline) {
+            unsigned age=!strcmp(scenario,"tick-limit-100") ? 100 : 101;
+            endpoint=32+(int)age;
+            assert(b2w_transport.gap.owner.cached_ms==scenario_origin+32);
+            frame(endpoint,endpoint-100,true);
+        }
+    }
+    if (post_step) { endpoint+=post_step;frame(endpoint,post_step,true); }
+    for (int i=1;i<=(post_step?57:58);i++) frame(endpoint+35*i,35,true);
+    assert(!b2_client.ui_interrupted);
+    if (partial_ssg || partial_chain) assert(cut_completed);
+    if (immediate) {
+        assert(!aged_command && !aged_tick && !b2w_fire.rearm && events>=4 && charges>=2);
+    } else {
+        assert(tick_case ? aged_tick : aged_command && followed_by_fresh);
+        if (resumption_expected) {
+            check(!awaiting_emission && !b2w_fire.rearm,"fresh held input fired on the first stock READY tick",__LINE__);
+        } else {
+            assert(awaiting_emission && player.weaponstate==WEAPON_READY);
+            if (!strcmp(scenario,"release")) assert(!b2w_fire.rearm && !(player.buttons&BUTTON_ATTACK));
+            else assert((b2w_fire.rearm || b2w_selector.rearm) && !b2w_fire.gap.hold &&
+                        !(player.buttons&BUTTON_ATTACK) && !(player.latched_buttons&BUTTON_ATTACK));
+            assert(events==boundary_events && charges==boundary_charges && player.pers.inventory[1]==boundary_ammo);
+        }
+    }
+    printf("PASS route=%s pacing=%s server_ticks=%u stock=%d/%d shells=%d events=%u charges=%u rearm=%d\n",
+           scenario,immediate?"immediate":"30pps",tick_count,player.weaponstate,player.ps.gunframe,player.pers.inventory[1],events,charges,b2w_fire.rearm);
+    return 0;
+}

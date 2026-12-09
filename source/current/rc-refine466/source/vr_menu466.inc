@@ -4,6 +4,7 @@
  * see docs/MODIFICATIONS.md and docs/PROVENANCE.md. */
 #include "../../runtime-menu442/source/b2_graphics270.h"
 static void B2G_Dependencies(menuFrameWork_t *menu);
+static void B2CH_Dependencies(menuFrameWork_t *menu);
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Included by the selected menu.c; uses its stock controls and commit-on-pop.
 static bool B2VR_Menu(const menuFrameWork_t *menu)
@@ -12,7 +13,8 @@ static bool B2VR_Menu(const menuFrameWork_t *menu)
 }
 
 static bool B2VR_Styled(const menuFrameWork_t *menu)
-{ return B2VR_Menu(menu) || (menu && menu->name && !strcmp(menu->name,"b2_graphics")); }
+{ return B2VR_Menu(menu) || (menu && menu->name &&
+    (!strcmp(menu->name,"b2_graphics") || !strcmp(menu->name,"b2_crosshair"))); }
 
 // Bits local to these menu dependencies; retain pre-existing grey/disabled flags.
 #define QMF_B2_LOCK534 BIT(7)
@@ -61,6 +63,7 @@ static bool B2VR_StockDependencies534(menuFrameWork_t *menu)
 static void B2VR_Dependencies(menuFrameWork_t *menu)
 {
     B2VR_StockDependencies534(menu);
+    if (menu && menu->name && !strcmp(menu->name,"b2_crosshair")) {B2CH_Dependencies(menu);return;}
     if (menu && menu->name && !strcmp(menu->name,"b2_graphics")) {B2G_Dependencies(menu);return;}
     if (!B2VR_Menu(menu) || menu->nitems != 13) return;
     const bool smooth = ((menuSpinControl_t *)menu->items[0])->curvalue == 1;
@@ -154,6 +157,7 @@ static menuSound_t B2VR_Action(menuCommon_t *item)
 }
 
 #include "b2_graphics_menu466.inc"
+#include "b2_crosshair_menu.inc"
 #include "../../controller-labels412/source/bindings412.inc"
 
 // The script has already created the ordinary keyboard Controls list.
@@ -208,6 +212,7 @@ void UI_B2VRInit(void)
 {
     B2VR_KeyboardBindings530();
     UI_B2GInit();
+    UI_B2CHInit();
     menuFrameWork_t *options = UI_FindMenu("options");
     if (!options || UI_FindMenu("b2_vr")) return;
     menuFrameWork_t *menu = UI_Mallocz(sizeof(*menu));

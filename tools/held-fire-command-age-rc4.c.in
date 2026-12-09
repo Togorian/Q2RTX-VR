@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Togorian, to the extent of rights held in project additions.
+// Selected rc.4 game command and tick consumers, before timing-only continuation.
+// 4b7a3fa737603f081c56d3b3fdceeef08ead0060 source/baseline/b2-consolidated215/inputs/origin-044/include/refresh/b2_weapon_fire.inc
+
+void B2W_WeaponCommand(edict_t *ent)
+{
+    if (!b2w_fire_local(ent)) return;
+    if (b2w_fire_death(ent,true)) return;
+    b2w_fire_transition(ent);
+    unsigned context=b2w_fire_context();
+    // B2W_Enter retired the previous command's emission events. Its displayed
+    // shot expires with them, even if both commands used the same aim sample.
+    if ((context&B2W_CONTEXT_NEW_COMMAND) && b2wn_previous.emitted_tracked)
+        b2wn_previous.display_emission=false;
+    if (b2w_fire_gap_wait(ent,context)) return;
+    if ((context&B2W_CONTEXT_COMMAND) && !(context&B2W_CONTEXT_NEW_COMMAND)) {
+        if (b2w_fire.hold) B2W_TRACE_GAME("backup-command",ent,NULL);
+        if (b2w_fire.hold_continued) b2w_fire_cancel(ent);
+        b2w_fire.hold=0;
+        // Recovered movement cannot retire or rearm a live firing cycle.
+        // Keep the last new command's held state without manufacturing a
+        // fresh edge on the next command or invoking Think_Weapon here.
+        if (b2w_fire.requested || b2w_fire.owned || b2w_fire.rearm) {
+            ent->client->buttons=(ent->client->buttons&~BUTTON_ATTACK)|(ent->client->oldbuttons&BUTTON_ATTACK);
+            ent->client->latched_buttons&=~BUTTON_ATTACK;
+        }
+        return;
+    }
+    if (b2w_fire.ordinary) return;
+    if (b2w_fire.requested && b2w_fire_blocked(ent)) return;
+    bool held=((ent->client->buttons|ent->client->latched_buttons)&BUTTON_ATTACK)!=0;
+    b2w_packet_t p; b2we_owner_t owner;
+    bool packet_valid=b2w_fire.requested && b2w_fire_packet(ent,&p);
+    bool valid=packet_valid && b2we_owner(ent,&p,&owner);
+    if ((valid && (!b2w_fire_armed(&p) || !b2we_binding(&owner,&b2w_fire.armed_owner))) || (b2w_fire.owned && (!valid || !b2w_fire_same_cycle(&p)))) {
+        if (b2w_fire.hold || b2w_fire.owned)
+            B2W_TRACE_GAME(!packet_valid?"command-packet":!valid?"command-owner":"command-binding-or-cycle",ent,packet_valid?&p:NULL);
+        b2w_fire_cancel(ent);
+    }
+    if (!valid && (b2w_fire.hold || b2w_fire.gap.hold)) {
+        B2W_TRACE_GAME(packet_valid?"command-owner":"command-packet",ent,packet_valid?&p:NULL);
+        b2w_fire_cancel(ent);
+    }
+    if (valid && (context&B2W_CONTEXT_NEW_COMMAND)) b2w_fire_hold_command(ent,&p,&owner);
+    // Only a real new command can release retirement/rearm, never a cleared cache.
+    if ((b2w_fire_context()&B2W_CONTEXT_NEW_COMMAND) && !held && !b2w_fire.owned &&
+        (!b2w_fire.requested || (valid && !p.attack))) {
+        b2w_fire.rearm=false; b2w_fire.armed=valid;
+        if (valid) { b2w_fire.armed_epochs=p.pose.epochs; b2w_fire.armed_game_epoch=p.game_epoch; b2w_fire.armed_owner=owner; }
+    }
+    if (b2w_fire.rearm || (b2w_fire.requested && (!valid || !p.attack))) {
+        ent->client->buttons&=~BUTTON_ATTACK; ent->client->latched_buttons&=~BUTTON_ATTACK;
+    }
+}
+
+bool B2W_WeaponBegin(edict_t *ent)
+{
+    if (!b2w_fire_local(ent)) return true;
+    if (b2w_fire_death(ent,false)) return true;
+    // Observe simulation aim before Weapon_Generic changes the model frame
+    // and before this callback generates recoil. This grants no firing authority.
+    b2wn_previous.aim_prepared=b2wn_state(ent,false,&b2wn_previous.aim);
+    b2wn_previous.display_emission=false;
+    unsigned context=b2w_fire_context();
+    if ((context&B2W_CONTEXT_COMMAND) && !(context&B2W_CONTEXT_NEW_COMMAND) && B2W_WeaponTracked(ent)) return false;
+    // Recovery also applies when switching to keyboard/mouse. A mode change
+    // cannot turn a retired tracked shot into an immediately ready weapon.
+    bool waiting=b2w_fire_gap_wait(ent,context);
+    if (b2w_fire_recovery(ent) || waiting) return false;
+    b2w_fire_transition(ent); b2w_fire.cancel=false; b2w_fire.emission=false;
+    b2w_fire.in_think=true; b2w_fire.packet_valid=false;
+    if (b2w_fire.ordinary || !B2W_WeaponTracked(ent)) return true;
+    if (b2w_fire.requested && b2w_fire_blocked(ent)) { b2w_fire.in_think=false;return false; }
+    b2w_packet_t p; b2we_owner_t owner;
+    bool packet_valid=b2w_fire.requested && b2w_fire_packet(ent,&p);
+    bool valid=packet_valid && b2we_owner(ent,&p,&owner);
+    if (valid && b2w_fire.hold_blocked && b2w_fire_hold_matches(ent,&p) &&
+        b2we_binding(&owner,&b2w_fire.armed_owner)) {
+        ent->client->buttons&=~BUTTON_ATTACK;ent->client->latched_buttons&=~BUTTON_ATTACK;
+        b2w_fire.in_think=false;return false;
+    }
+    if (!valid || b2w_fire.rearm || !b2w_fire_armed(&p) ||
+        !b2we_binding(&owner,&b2w_fire.armed_owner) ||
+        (b2w_fire.owned && (!b2w_fire_same_cycle(&p) || !b2we_binding(&owner,&b2w_fire.cycle_owner)))) {
+        if (b2w_fire.hold || b2w_fire.owned)
+            B2W_TRACE_GAME(!packet_valid?"tick-packet":!valid?"tick-owner":
+                b2w_fire.rearm?"tick-rearm":"tick-binding-or-cycle",ent,packet_valid?&p:NULL);
+        b2w_fire_cancel(ent);
+        ent->client->buttons&=~BUTTON_ATTACK; ent->client->latched_buttons&=~BUTTON_ATTACK;
+        if (ent->health<1 || (b2w_fire.owned && b2w_fire.emitted && b2w_fire_delayed())) return true;
+        b2w_fire.in_think=false; return false;
+    }
+    b2w_fire.packet=p; b2w_fire.packet_valid=true;
+    VectorCopy(ent->client->v_angle,b2w_fire.command_angles);
+    if (!p.attack) { ent->client->buttons&=~BUTTON_ATTACK; ent->client->latched_buttons&=~BUTTON_ATTACK; }
+    return true;
+}
+
+static bool b2w_fire_gap_wait(edict_t *ent, unsigned context)
+{
+    if (!b2w_fire.gap.hold) return false;
+    if ((context&B2W_CONTEXT_SUSPENDED) && b2w_fire_gap_owner(ent,&b2w_fire.gap)) {
+        ent->client->buttons&=~BUTTON_ATTACK;ent->client->latched_buttons&=~BUTTON_ATTACK;
+        return true;
+    }
+    if (!(context&B2W_CONTEXT_RESUMING) || !b2w_fire_gap_owner(ent,&b2w_fire.gap)) {
+        B2W_TRACE_GAME("cached-head-intent-cancelled",ent,NULL);
+        b2w_fire_cancel(ent);
+    }
+    return false;
+}

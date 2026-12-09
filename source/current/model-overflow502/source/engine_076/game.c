@@ -1089,10 +1089,10 @@ bool SV_B2WeaponAPI(b2w_game_api_t *out)
     edict_t *ent=EDICT_NUM(1); if (!ent->inuse || !ent->client) return false;
     if (!b2w_api.version) {
         b2w_get_api_t query=Sys_GetProcAddress(game_library,"GetB2WeaponAPI");
-        b2w_host_t host={sizeof(host),B2W_API,Sys_Milliseconds,B2W_Current,B2W_Context,B2WE_Owner,B2WE_Record,B2WN_Enabled,B2WN_Sample,B2RM_Current,B2RM_Accept,B2TP_Enabled,B2TP_Current,B2TP_Result};
+        b2w_host_t host={sizeof(host),B2W_API,Sys_Milliseconds,B2W_Current,B2W_Context,B2WE_Owner,B2WE_Record,B2WN_Enabled,B2WN_Sample,B2RM_Current,B2RM_Accept,B2TP_Enabled,B2TP_Current,B2TP_Result,B2W_Blocked,B2W_AgedHold,B2W_Refusal};
         b2w_game_api_t api={0};
         if (!query || !query(B2W_API,sizeof(api),&host,&api) || api.version!=B2W_API || api.size!=sizeof(api) ||
-            !api.inventory || !api.preview || !api.select || !api.reset || !api.teleport_preview) return false;
+            !api.inventory || !api.preview || !api.select || !api.reset || !api.teleport_preview || !api.suspend_hold) return false;
         b2w_api=api;
     }
     *out=b2w_api; return true;

@@ -22,7 +22,7 @@ Check that Quake II RTX runs normally with your full-game data before adding the
 
 ## First installation
 
-1. **Download the playable release.** Open the [latest release](https://github.com/Togorian/Q2RTX-VR/releases/latest) and download the versioned runtime ZIP and its matching `.sha256` file from **Assets**. For example, version 0.8.4 uses `Q2RTX-VR-v0.8.4.zip`. Follow the checksum instructions on that release page to verify the download. The source-code archives are for building the software, not playing it.
+1. **Download the playable release.** Open the [latest release](https://github.com/Togorian/Q2RTX-VR/releases/latest) and download the versioned runtime ZIP and its matching `.sha256` file from **Assets**. Version 0.8.5 uses `Q2RTX-VR-v0.8.5.zip`. Follow the checksum instructions on that release page to verify the download. The source-code archives are for building the software, not playing it.
 
 2. **Close Quake II RTX and extract the complete `Q2RTX VR` folder into its installation folder.** Place it alongside the existing `baseq2` folder. The launcher should be at:
 

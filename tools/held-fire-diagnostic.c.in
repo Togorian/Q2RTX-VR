@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Togorian, to the extent of rights held in project additions.
+// Inserted after the shared stock super-shotgun and command fixture.
+// Other game, menu and lifecycle state stays eligible in these schedules.
+typedef unsigned qhandle_t;
+static struct { struct { bool valid; struct { int gunindex; struct { int pm_type; } pmove; } ps; } frame;
+                qhandle_t model_draw[2]; } cl;
+static bool b2w_config_feature, b2w_move_latched;
+static int b2w_hud;
+static void b2w_update_configuration(void) {}
+static void B2_ProcessInterruptions(void) {}
+static bool b2_controller_enabled(void) { return true; }
+static bool b2_controller_intermission_attack(uint32_t t) { return false; }
+static bool B2_ControllerDeadAttack(uint32_t t) { return false; }
+static unsigned B2XR_InputGeneration(void) { return epochs.xr; }
+static unsigned fixture_action_generation;
+static unsigned B2XR_ActionGeneration594(void) { return fixture_action_generation; }
+
+/* SELECTOR_AND_PRE_SERVER */
+
+// Real selector update with admitted head, grip and actions. The fixture
+// supplies a closed selector, tested grip value and no selection target.
+static bool diagnostic_select(bool physical)
+{
+    b2c_snapshot_t *s=&b2_controller_sample;
+    s->hands[hand].squeeze=selector;
+    s->hands[1-hand].squeeze=items_button;
+    s->hands[hand].squeeze_active=true;
+    s->hands[fire_source/6].trigger=physical ? 1.f : 0;
+    s->serial=serial+1;
+    s->pose_time=now;
+    s->generation=epochs.action;
+    s->xr_generation=epochs.xr;
+    s->capture_ms=now-fixture_capture_age;
+    s->head_ms=fixture_head_ms;
+    s->head_orientation[3]=1;
+    b2c_step_turn(&b2_controller,s,now,fixture_destination,hand,200,B2C_TURN_SNAP,360,45);
+    if (!b2_controller.valid || b2_controller.wait_neutral) return false;
+    b2w_selection_t selection=B2W_Select(&b2w_selector,s,&epochs,now,hand,true,true,
+                                        (uint16_t)(1u<<slot),-1);
+    b2w_actions_suppressed=selection.suppress || b2w_selector.open ||
+                           b2w_selector.rearm || b2w_pending_token!=0;
+    return b2_controller.intent.attack && !b2w_actions_suppressed;
+}
+
+static void observe(const char *phase)
+{
+    printf("OBS %s cmd=%u server=%d sample=%llu head=%u hold=%llu blocked=%d selector=%d/%d "
+           "buttons=%d latch=%d stock=%d/%d ammo=%d volleys=%u events=%u charges=%u flashes=%u noises=%u\n",
+           phase,number,level.framenum,(unsigned long long)serial,b2_controller_sample.head_ms,
+           (unsigned long long)b2w_hold.id,b2w_blocked_preview.active,b2w_selector.open,b2w_selector.rearm,
+           player.buttons,player.latched_buttons,player.weaponstate,player.ps.gunframe,
+           player.pers.inventory[1],volleys,events,charges,flashes,noises);
+}
+
+static void sample_command(enum geometry shape,bool physical,bool allow_edge,unsigned head_age)
+{
+    fixture_head_ms=now+fixture_step-head_age;
+    command(shape,physical,NORMAL,allow_edge);
+    observe("command");
+}
+
+static void server_tick(void)
+{
+    tick();
+    observe("server");
+}
+
+static void start_weapon(unsigned weapon,int cut)
+{
+    reset(weapon);
+    fixture_action_generation=epochs.action;
+    cl.frame.valid=true;cl.frame.ps.gunindex=1;cl.model_draw[1]=handle;b2tp_use=false;
+    memset(&b2_controller,0,sizeof(b2_controller));
+    fixture_destination=B2C_GAME;
+    for (unsigned i=0;i<B2B_COUNT;i++) b2b_live.input[i]=25;
+    hand=1;fire_source=7;fixture_dominant.integer=hand;
+    b2b_live.input[B2B_FIRE]=7;b2b_live.input[B2B_SELECT]=8;b2b_live.input[B2B_ITEMS]=2;
+    for (unsigned h=0;h<2;h++) {
+        b2_controller_sample.hands[h].active556=B2C_TRIGGER556|B2C_GRIP556;
+        b2_controller_sample.hands[h].ready556=b2_controller_sample.hands[h].active556;
+    }
+    b2_controller.requested=true;
+    b2_client.origin_latched=true;
+    b2_client.world_epoch=epochs.world;
+    b2_client.recenter_epoch=epochs.recentre;
+    b2w_owner_epoch=epochs.owner;
+    // Configure the selector, demonstrate neutral, then allow an ordinary press.
+    for (int i=0;i<3;i++) sample_command(FREE,false,false,0);
+    assert(!b2w_selector.rearm && !b2w_actions_suppressed);
+    if (cut==-2) player.weapon_thunk=true; // A think already happened during this server frame.
+    animated_only=cut>=0;block_after_events=cut;
+    sample_command(FREE,true,true,0);
+    server_tick();
+}
+
+static void start_held(void)
+{
+    start_weapon(2,-1);
+    assert(b2w_hold.id && events==2 && charges==1 && player.pers.inventory[1]==98);
+}
+
+static void held_ticks(int count)
+{
+    for (int i=0;i<count;i++) {
+        sample_command(FREE,true,false,0);
+        server_tick();
+    }
+}
+
+static void release_and_retry(void)
+{
+    assert(!b2_client.ui_interrupted && events==2 && player.pers.inventory[1]==98);
+    for (int i=0;i<3;i++) sample_command(FREE,false,false,0);
+    assert(!b2w_selector.rearm);
+    sample_command(FREE,true,true,0);
+    server_tick();
+    assert(events==4 && charges==2 && player.pers.inventory[1]==96);
+}
+
+static void previous_head(unsigned age)
+{
+    start_held();
+    // At publication this head is 8 ms younger than at the pre-server check.
+    sample_command(FREE,true,false,age-8);
+    uint64_t armed=b2w_hold.id;
+    assert(armed && b2c_sample_valid(&b2_controller_sample,now));
+    now+=8;
+    uint32_t next_head=now-1; // New tracked render head; controller has not read it.
+    assert(now-b2_controller_sample.head_ms==age);
+    B2W_PreServerFrame();
+    observe("pre-server");
+    if (age==100) assert(b2w_hold.id==armed && !b2w_selector.rearm);
+#ifdef FIXTURE_RC3
+    else assert(!b2w_hold.id && b2w_selector.rearm && !B2W_Ready(now));
+#else
+    else assert(b2w_selector.rearm && !B2W_Ready(now));
+#endif
+    // Client input follows the server in the same outer iteration.
+    fixture_step=0;
+    sample_command(FREE,true,false,now-next_head);
+    fixture_step=8;
+    assert(b2c_sample_valid(&b2_controller_sample,now) && !b2_client.ui_interrupted);
+    held_ticks(16);
+#ifdef FIXTURE_RC3
+    if (age==100) assert(events==4 && charges==2 && player.pers.inventory[1]==96);
+    else {
+        assert(!b2w_hold.id && b2w_selector.rearm && player.weaponstate==WEAPON_READY);
+        release_and_retry();
+    }
+#else
+    assert(events==4 && charges==2 && player.pers.inventory[1]==96);
+    if (age==101) assert(b2w_selector.rearm && !b2w_selector.open);
+#endif
+}
+
+static void grip_at_wall(bool moderate)
+{
+    start_held();
+    selector=moderate ? .40f : .34f;
+    sample_command(FREE,true,false,0);
+    assert(!b2w_selector.open && !b2w_selector.rearm);
+    assert(moderate ? !b2w_hold.id : !!b2w_hold.id);
+    sample_command(SOLID,true,false,0);
+    server_tick();
+    assert(b2w_selector.rearm && !b2w_selector.open);
+    selector=0;
+    held_ticks(16);
+    if (moderate) release_and_retry();
+    else assert(events==4 && charges==2 && player.pers.inventory[1]==96);
+}
+
+/* CACHE_GAP_SCHEDULES */
+
+int main(int argc,char **argv)
+{
+    assert(argc==3);
+    int trace_enabled=atoi(argv[2]);
+    /* SET_TRACE */
+    if (!strcmp(argv[1],"head-100")) previous_head(100);
+    else if (!strcmp(argv[1],"head-101")) previous_head(101);
+    else if (!strcmp(argv[1],"grip-low")) grip_at_wall(false);
+    else if (!strcmp(argv[1],"grip-moderate")) grip_at_wall(true);
+    else if (!strcmp(argv[1],"limit")) {
+        start_held();
+        /* REPEAT_TRACE */
+        observe("limit");
+    } else cache_gap_case(argv[1]);
+    return 0;
+}

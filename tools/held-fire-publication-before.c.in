@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Togorian, to the extent of rights held in project additions.
+// Selected pre-correction functions and publication branch from 285db4694b0b74d93707cc209d55dcf5803167cf.
+
+/* B2W_Publish */
+bool B2W_Publish(const b2w_packet_t *packet, uint32_t now)
+{
+    if (!packet || !b2w_packet_current(packet,now) ||
+        (b2w_transport.published && (packet->pose.serial<=b2w_transport.publication.pose.serial ||
+            packet->pose.pose_time<b2w_transport.publication.pose.pose_time))) {
+        B2W_Reset(); return false;
+    }
+    b2w_transport.publication=*packet; b2w_transport.published=true;
+    b2w_transport.presentation_valid=false;
+    return true;
+}
+
+/* B2W_Enter */
+bool B2W_Enter(uint32_t sequence, unsigned ordinal, const b2w_command_t *command,
+    bool fresh, uint32_t now)
+{
+    b2w_transport.in_command=true; b2w_transport.current_valid=false;
+    b2w_transport.fresh_command=fresh;
+    if (!b2w_transport.requested) return false;
+    if (!fresh) return true; // Movement recovery remains; no tracked attack/select.
+    b2w_transport.last_valid=false;
+    b2w_transport.last_presentation_valid=false;
+    b2w_transport.event_count=0;
+    b2w_bound_t *p=&b2w_transport.bound[sequence%B2W_PACKETS];
+    if (!p->valid || p->sequence!=sequence || ordinal>=B2W_ORDINALS) return true;
+    b2w_final_t *f=&p->commands[ordinal];
+    bool used=p->used[ordinal]; p->used[ordinal]=true;
+    if (used || !f->valid || !b2w_command_valid(command) ||
+        !b2w_command_equal(&f->command,command,true) || !b2w_packet_current(&f->packet,now)) return true;
+    b2w_transport.current=b2w_transport.last=f->packet;
+    b2w_transport.current_valid=b2w_transport.last_valid=true;
+    if (f->presentation_valid) {
+        b2wp_record_t *r=&b2w_transport.last_presentation;
+        memset(r,0,sizeof(*r));r->size=sizeof(*r);r->version=B2WP_VERSION;
+        r->source=f->presentation;r->packet=f->packet;r->command=f->command;
+        r->number=f->number;r->sequence=sequence;r->ordinal=ordinal;
+        b2w_transport.last_presentation_valid=true;
+    }
+    return !f->packet.attack || !b2w_transport.attack;
+}
+
+/* b2w_consumed_at */
+static bool b2w_consumed_at(b2w_packet_t *out, uint32_t now, bool blocked)
+{
+    if (!out) return false;
+    memset(out,0,sizeof(*out));
+    const b2w_packet_t *p=b2w_transport.in_command ? &b2w_transport.current : &b2w_transport.last;
+    bool valid=b2w_transport.in_command ? b2w_transport.current_valid : b2w_transport.last_valid;
+    if (!valid || p->blocked!=blocked || !b2w_packet_current(p,now) ||
+        (p->hold && !B2W_HoldCurrent(p->hold,now))) return false;
+    *out=*p; out->attack=out->attack && b2w_transport.attack;
+    return true;
+}
+
+/* b2w_fire_blocked */
+static bool b2w_fire_blocked(edict_t *ent, bool new_command)
+{
+    b2w_packet_t p;
+    if (!b2w_host.blocked || !b2w_host.blocked(&p)) return false;
+    if (b2w_live_player()==ent && b2w_game_packet(&p,ent) && p.blocked && !p.attack &&
+        p.weapon==b2w_fire_slot(ent) &&
+        ((new_command && p.pose.serial>b2w_fire.hold_serial) || (b2w_fire.hold_blocked &&
+         p.pose.serial==b2w_fire.hold_serial && p.pose.capture_ms==b2w_fire.hold_ms)))
+        b2w_fire_obstruct(ent,&p);
+    b2w_fire_cancel(ent);
+    ent->client->buttons&=~BUTTON_ATTACK;ent->client->latched_buttons&=~BUTTON_ATTACK;
+    return true;
+}
+
+/* B2W_WeaponCommand */
+void B2W_WeaponCommand(edict_t *ent)
+{
+    if (!b2w_fire_local(ent)) return;
+    if (b2w_fire_death(ent,true)) return;
+    b2w_fire_transition(ent);
+    unsigned context=b2w_fire_context();
+    if ((context&B2W_CONTEXT_COMMAND) && !(context&B2W_CONTEXT_NEW_COMMAND)) {
+        if (b2w_fire.hold_continued) b2w_fire_cancel(ent);
+        b2w_fire.hold=0;
+        // Recovered movement cannot retire or rearm a live firing cycle.
+        // Keep the last new command's held state without manufacturing a
+        // fresh edge on the next command or invoking Think_Weapon here.
+        if (b2w_fire.requested || b2w_fire.owned || b2w_fire.rearm) {
+            ent->client->buttons=(ent->client->buttons&~BUTTON_ATTACK)|(ent->client->oldbuttons&BUTTON_ATTACK);
+            ent->client->latched_buttons&=~BUTTON_ATTACK;
+        }
+        return;
+    }
+    if (b2w_fire.ordinary) return;
+    if (b2w_fire.requested && b2w_fire_blocked(ent,(context&B2W_CONTEXT_NEW_COMMAND)!=0)) return;
+    bool held=((ent->client->buttons|ent->client->latched_buttons)&BUTTON_ATTACK)!=0;
+    b2w_packet_t p; b2we_owner_t owner;
+    bool valid=b2w_fire.requested && b2w_fire_packet(ent,&p) && b2we_owner(ent,&p,&owner);
+    if ((valid && (!b2w_fire_armed(&p) || !b2we_binding(&owner,&b2w_fire.armed_owner))) || (b2w_fire.owned && (!valid || !b2w_fire_same_cycle(&p)))) b2w_fire_cancel(ent);
+    if (!valid && b2w_fire.hold) b2w_fire_cancel(ent);
+    if (valid && (context&B2W_CONTEXT_NEW_COMMAND)) b2w_fire_hold_command(ent,&p,&owner);
+    // Only a real new command can release retirement/rearm, never a cleared cache.
+    if ((b2w_fire_context()&B2W_CONTEXT_NEW_COMMAND) && !held && !b2w_fire.owned &&
+        (!b2w_fire.requested || (valid && !p.attack))) {
+        b2w_fire.rearm=false; b2w_fire.armed=valid;
+        if (valid) { b2w_fire.armed_epochs=p.pose.epochs; b2w_fire.armed_game_epoch=p.game_epoch; b2w_fire.armed_owner=owner; }
+    }
+    if (b2w_fire.rearm || (b2w_fire.requested && (!valid || !p.attack))) {
+        ent->client->buttons&=~BUTTON_ATTACK; ent->client->latched_buttons&=~BUTTON_ATTACK;
+    }
+}
+
+/* obstructed publication */
+if (blocked) b2w_track_fire_hold(&packet,&presentation,&checked,true,now);
+        else b2w_hold.id=0;
+        if (first || !packet.hold) B2W_Reset();
+        B2W_SetContext(true,&epochs,false,now);
+        if (packet.hold) {
+            packet.attack=false;packet.blocked=true;
+            if (!B2W_Publish(&packet,now)) goto refuse;
+        }

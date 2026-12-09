@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Togorian, to the extent of rights held in project additions.
+// Selected production functions are inserted below. Dry-floor and host callbacks
+// are controlled seams; this does not start a server, renderer or headset.
+#define USE_CLIENT 1
+#include "shared/shared.h"
+#include "b2_teleport_bridge.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef assert
+#undef assert
+#endif
+#define assert(x) do {if(!(x)){fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x);exit(86);}}while(0)
+const vec3_t vec3_origin={0};
+typedef struct {vec3_t oldvelocity;float fall_value,fall_time;} gclient_t;
+typedef struct edict_s {
+    entity_state_t s;
+    gclient_t *client;
+    struct edict_s *groundentity;
+    vec3_t velocity;
+    int movetype,waterlevel,health,pain_debounce_framenum;
+} edict_t;
+static edict_t entities[3],*world=&entities[0],*player=&entities[1];
+static gclient_t client;
+static struct {unsigned intermission_framenum;int framenum;float time;} level;
+static struct {struct {pmove_state_t pm;} last;} obs_trace;
+static bool b2tp_moved,request_ready,enabled,packet_valid,ack_ok,ack_accepted,blocked;
+static int result_calls,damage_total,faults;
+static b2tp_request_t request;
+static b2w_host_t b2w_host;
+static cvar_t deathmatch_value,dmflags_value,*deathmatch=&deathmatch_value,*dmflags=&dmflags_value;
+enum {MOVETYPE_NOCLIP=1,MOD_FALLING=1};
+#define FALL_TIME .3f
+static edict_t *b2w_live_player(void){return player;}
+static bool b2w_game_packet(const b2w_packet_t *p,edict_t *ent){(void)p;return ent==player&&packet_valid;}
+static bool host_enabled(void){return enabled;}
+static bool host_current(b2w_packet_t *out){*out=request.aim;return request_ready;}
+static bool host_teleport(b2tp_request_t *out){*out=request;return request_ready;}
+static bool host_result(uint32_t number,bool accepted,const float origin[3],uint8_t flags,uint8_t time)
+{
+    assert(number==request.number);result_calls++;ack_accepted=accepted;
+    if(accepted){assert(flags&PMF_TIME_TELEPORT);assert(time==2);assert(origin[0]==128);}
+    return ack_ok;
+}
+static void observer_walk_fault(const char *why,edict_t *ent){(void)why;assert(ent==player);faults++;}
+static b2tp_trace_t b2tp_game_trace(void *ctx,const float start[3],const float mins[3],
+    const float maxs[3],const float end[3],bool actors)
+{
+    (void)ctx;(void)maxs;(void)actors;
+    b2tp_trace_t t={0};t.fraction=1;VectorCopy(end,t.end);
+    if(blocked){t.startsolid=true;return t;}
+    if(start[2]+mins[2]>=0 && end[2]+mins[2]<0){
+        t.fraction=(start[2]+mins[2])/(start[2]-end[2]);
+        for(unsigned i=0;i<3;i++)t.end[i]=start[i]+t.fraction*(end[i]-start[i]);
+        t.normal[2]=1;t.ground=(uintptr_t)world;
+    }
+    return t;
+}
+static int b2tp_game_occupants(void *ctx,const float origin[3],const float mins[3],const float maxs[3],bool damage)
+{(void)ctx;(void)origin;(void)mins;(void)maxs;(void)damage;return 0;}
+static int contents(const vec3_t p){(void)p;return 0;}
+static struct {int (*pointcontents)(const vec3_t);} gi={contents};
+static void T_Damage(edict_t *ent,edict_t *inflictor,edict_t *attacker,const vec3_t dir,
+    const vec3_t point,const vec3_t normal,int damage,int kick,int flags,int mod)
+{(void)inflictor;(void)attacker;(void)dir;(void)point;(void)normal;(void)kick;(void)flags;assert(ent==player&&mod==MOD_FALLING);damage_total+=damage;}
+/* TELEPORT_USE */
+/* TELEPORT_OWNER */
+/* TELEPORT_MOVE */
+/* FALLING */
+static float xyspeed,bobmove;
+static int bobcycle;
+static struct {float bobtime;} bobclient,*current_client=&bobclient;
+/* CLIENT_EVENT */
+
+// Actual server event expiry and client duplicate suppression are exercised;
+// copying the event below stands in for wire encoding/decoding.
+#define USE_MVD_CLIENT 0
+#define USE_FPS 1
+static bool server_framesync=true,client_framesync=true;
+#define SV_FRAMESYNC server_framesync
+#define CL_FRAMESYNC client_framesync
+static struct {int num_edicts;} game_exports={3},*ge=&game_exports;
+#define EDICT_NUM(i) (&entities[i])
+/* PREP_WORLD */
+typedef struct {
+    int modelindex,modelindex2,modelindex3,modelindex4,event,frame;
+    unsigned effects,morefx,renderfx;
+    vec3_t origin,old_origin;
+} centity_state_t;
+typedef struct {
+    centity_state_t prev,current;
+    int event_frame,trailcount,prev_frame,anim_start;
+    float flashlightfrac;
+    vec3_t lerp_origin;
+} centity_t;
+static centity_t cl_entities[3];
+static struct {
+    struct {int number,clientNum;} frame;
+    struct {bool extended;} csr;
+    int framediv,servertime,frametime;
+} cl;
+static cvar_t nolerp,footsteps,*cl_nolerp=&nolerp,*cl_footsteps=&footsteps;
+static cvar_t vr_value,sound_value,particles_value;
+static cvar_t *Cvar_Get(const char *name,const char *value,int flags)
+{
+    (void)value;(void)flags;
+    if(!strcmp(name,"b2_teleport_sound301"))return &sound_value;
+    assert(!strcmp(name,"b2_teleport_particles301"));return &particles_value;
+}
+static int Cvar_VariableInteger(const char *name){assert(!strcmp(name,"b2_openxr"));return vr_value.integer;}
+static int sound_calls,particle_calls,other_calls;
+static qhandle_t S_RegisterSound(const char *name){return !strcmp(name,"misc/tele1.wav")?1:2;}
+static void S_StartSound(const vec3_t origin,int number,int channel,qhandle_t sound,float volume,float attenuation,float offset)
+{(void)origin;(void)number;(void)channel;(void)volume;(void)attenuation;(void)offset;if(sound==1)sound_calls++;else other_calls++;}
+static void CL_TeleportParticles(const vec3_t origin){(void)origin;particle_calls++;}
+static void CL_TeleporterParticles(const vec3_t origin){(void)origin;other_calls++;}
+static void CL_TeleporterParticles2(const vec3_t origin){(void)origin;other_calls++;}
+static void CL_BarrelExplodingParticles(const vec3_t origin){(void)origin;other_calls++;}
+static void CL_ItemRespawnParticles(const vec3_t origin){(void)origin;other_calls++;}
+static void CL_PlayFootstepSfx(int id,int number,float volume,float attenuation)
+{(void)id;(void)number;(void)volume;(void)attenuation;other_calls++;}
+#define FOOTSTEP_ID_LADDER 1
+/* UPDATE_OLD */
+/* PARSE_EVENT */
+
+static pmove_t movement;
+static void reset(float previous,bool held)
+{
+    memset(entities,0,sizeof entities);memset(&client,0,sizeof client);
+    memset(&movement,0,sizeof movement);memset(&request,0,sizeof request);
+    memset(&obs_trace,0,sizeof obs_trace);memset(&level,0,sizeof level);
+    memset(cl_entities,0,sizeof cl_entities);memset(&cl,0,sizeof cl);
+    player->client=&client;player->s.modelindex=MODELINDEX_PLAYER;player->health=100;
+    client.oldvelocity[2]=previous;
+    movement.s.pm_type=PM_NORMAL;movement.s.origin[2]=60*8;
+    movement.s.velocity[2]=(short)(previous*8);
+    movement.s.pm_flags=(held?PMF_JUMP_HELD:0)|PMF_TIME_LAND|PMF_TIME_WATERJUMP;
+    VectorSet(movement.mins,-16,-16,-24);VectorSet(movement.maxs,16,16,32);movement.viewheight=22;
+    request.aim.pose.hand=1;request.aim.pose.serial=5;request.aim.pose.pose_time=6;
+    request.aim.game_epoch=7;request.number=1;request.generation=1;request.executed=true;
+    request.range=768;VectorSet(request.target,128,0,24);
+    enabled=request_ready=packet_valid=ack_ok=true;blocked=ack_accepted=b2tp_moved=false;
+    result_calls=damage_total=faults=sound_calls=particle_calls=other_calls=0;
+    xyspeed=300;bobmove=1;bobcycle=0;current_client->bobtime=0;
+    b2w_host=(b2w_host_t){0};b2w_host.current=host_current;b2w_host.teleport_enabled=host_enabled;
+    b2w_host.teleport_current=host_teleport;b2w_host.teleport_result=host_result;
+    cl.frame.clientNum=0;cl.framediv=3;cl.frame.number=1;cl.frametime=33;
+    vr_value.integer=sound_value.integer=particles_value.integer=1;
+}
+static void apply_pmove(void)
+{
+    for(unsigned i=0;i<3;i++){player->s.origin[i]=movement.s.origin[i]*.125f;player->velocity[i]=movement.s.velocity[i]*.125f;}
+    player->groundentity=movement.groundentity;player->waterlevel=movement.waterlevel;
+}
+static void publish_event(int number)
+{
+    centity_state_t state={0};
+    state.event=entities[number].s.event;state.modelindex=entities[number].s.modelindex;
+    VectorCopy(entities[number].s.origin,state.origin);
+    entity_update_old(&cl_entities[number],&state,state.origin);
+    cl_entities[number].current=state;parse_entity_event(number);
+}
+static void accepted_effects(float previous,bool held,int sound,int particles)
+{
+    reset(previous,held);sound_value.integer=sound;particles_value.integer=particles;
+    B2W_TeleportMove(player,&movement);
+    assert(result_calls==1&&ack_accepted&&b2tp_moved&&!faults);
+    assert(movement.s.pm_flags==((held?PMF_JUMP_HELD:0)|PMF_TIME_TELEPORT|PMF_ON_GROUND));
+    assert(movement.s.pm_time==2&&movement.s.velocity[2]==0);
+    assert(player->s.event==EV_PLAYER_TELEPORT);
+    apply_pmove();P_FallingDamage(player);G_SetClientEvent(player);
+    assert(player->s.event==EV_PLAYER_TELEPORT);
+    assert(!damage_total&&client.oldvelocity[2]==0);
+    publish_event(1);assert(sound_calls==sound&&particle_calls==particles&&!other_calls);
+    // Repeated event in the next subframe must not play again.
+    cl.frame.number++;publish_event(1);assert(sound_calls==sound&&particle_calls==particles);
+    SV_PrepWorldFrame();assert(!player->s.event);
+    cl.frame.number++;publish_event(1);assert(sound_calls==sound&&particle_calls==particles);
+    // A later distinct teleport can play again after the normal clear frame.
+    player->s.event=EV_PLAYER_TELEPORT;cl.frame.number++;publish_event(1);
+    assert(sound_calls==2*sound&&particle_calls==2*particles);
+}
+int main(void)
+{
+    const float speeds[]={270,200,-200,-800,0};
+    for(unsigned i=0;i<sizeof speeds/sizeof *speeds;i++)for(unsigned held=0;held<2;held++)
+        for(int sound=0;sound<2;sound++)for(int particles=0;particles<2;particles++)
+            accepted_effects(speeds[i],held!=0,sound,particles);
+    puts("PASS: jump-held/released airborne/stationary teleport retains event and all sound/particle toggle combinations");
+    for(int failure=0;failure<7;failure++){
+        reset(-800,true);vec3_t old;VectorCopy(client.oldvelocity,old);pmove_state_t pm=movement.s;
+        if(failure==0)request_ready=false; // KBM/non-request route.
+        if(failure==1)enabled=false;
+        if(failure==2)packet_valid=false;
+        if(failure==3)blocked=true;
+        if(failure==4)request.acknowledged=true;
+        if(failure==5)request.aim.attack=true;
+        if(failure==6)movement.s.pm_time=1;
+        pm=movement.s;B2W_TeleportMove(player,&movement);
+        assert(!ack_accepted&&!b2tp_moved&&!player->s.event);
+        assert(!memcmp(old,client.oldvelocity,sizeof old)&&!memcmp(&pm,&movement.s,sizeof pm));
+    }
+    puts("PASS: no request, disabled, stale packet, rejected landing, duplicate, attack and active timer leave landing history untouched");
+    // A real subsequent landing still produces its stock damage and event.
+    reset(0,true);B2W_TeleportMove(player,&movement);apply_pmove();SV_PrepWorldFrame();
+    client.oldvelocity[2]=-800;P_FallingDamage(player);
+    assert(player->s.event==EV_FALLFAR&&damage_total==17);
+    // Stock-event/remote/flat paths retain their existing event consumer policy.
+    reset(0,false);vr_value.integer=0;sound_value.integer=particles_value.integer=0;
+    player->s.event=EV_PLAYER_TELEPORT;publish_event(1);assert(sound_calls==1&&particle_calls==1);
+    vr_value.integer=1;entities[2].s.event=EV_PLAYER_TELEPORT;publish_event(2);
+    assert(sound_calls==2&&particle_calls==2);
+    // An acknowledgement failure is still a stop; this is not a lifecycle bypass.
+    reset(270,true);ack_ok=false;B2W_TeleportMove(player,&movement);assert(faults==1);
+    puts("PASS: physical landing damage, stock/remote effects and acknowledgement safeguard retained");
+    return 0;
+}

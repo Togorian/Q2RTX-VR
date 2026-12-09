@@ -14,7 +14,10 @@ typedef struct {
     b2w_packet_t packet;
     uint32_t number;
     b2wp_source_t presentation;
-    bool valid, presentation_valid;
+    bool valid, presentation_valid, aged_at_bind;
+    const char *refusal;
+    uint64_t latest_serial;
+    uint32_t refused_at, latest_capture_ms, latest_head_ms;
 } b2w_final_t;
 typedef struct {
     b2w_final_t commands[B2W_ORDINALS];
@@ -25,12 +28,24 @@ typedef struct {
 static struct {
     bool requested, attack, published, in_command, fresh_command, current_valid, last_valid;
     b2w_epochs_t epochs;
-    b2w_packet_t publication, current, last;
+    b2w_packet_t publication, current, last, obstruction;
     b2wp_source_t presentation;
     b2we_event_t events[B2WE_EVENTS];
     uint64_t event_count;
     b2wp_record_t last_presentation;
+    b2w_gap_t before_command;
+    bool last_aged_at_bind;
+    const char *refusal;
+    b2w_gap_t refusal_detail;
     bool presentation_valid, last_presentation_valid;
+    struct {
+        b2w_gap_t owner;
+        uint64_t queued_serial, first_fresh;
+        uint32_t number, first_capture_ms, first_head_ms;
+        bool resuming;
+    } gap;
+    uint64_t retired_serial, resumed_hold;
+    uint32_t resumed_number;
     b2w_packet_t acknowledgement;
     bool acknowledged, selection_accepted;
     uint32_t acknowledged_ms;
@@ -60,14 +75,149 @@ unsigned B2W_Context(void)
 {
     return (b2w_transport.requested ? B2W_CONTEXT_REQUESTED : 0) |
         (b2w_transport.in_command ? B2W_CONTEXT_COMMAND : 0) |
-        (b2w_transport.in_command && b2w_transport.fresh_command ? B2W_CONTEXT_NEW_COMMAND : 0);
+        (b2w_transport.in_command && b2w_transport.fresh_command ? B2W_CONTEXT_NEW_COMMAND : 0) |
+        (b2w_transport.gap.owner.hold && !b2w_transport.gap.resuming ? B2W_CONTEXT_SUSPENDED : 0) |
+        (b2w_transport.gap.resuming ? B2W_CONTEXT_RESUMING : 0);
 }
 static bool b2w_packet_current(const b2w_packet_t *p, uint32_t now)
 {
     return b2w_transport.requested && B2W_PoseCurrent(&p->pose,&b2w_transport.epochs,now) &&
-        p->game_epoch && p->weapon>=0 && p->weapon<12 &&
+        p->game_epoch && p->weapon>=0 && p->weapon<12 && p->hold<=p->pose.serial &&
+        (!p->blocked || (p->hold && !p->attack && !p->selection && p->slot==-1)) &&
         (!p->selection || (p->slot>=0 && p->slot<12 && (uint32_t)(now-p->selection_ms)<=100));
 }
+static bool b2w_gap_live(uint32_t now)
+{
+    if (b2w_transport.gap.owner.reason!=B2W_AGE_CACHED_HEAD || !b2w_transport.gap.first_fresh)
+        return now-b2w_transport.gap.owner.cached_ms<=100;
+    return now-b2w_transport.gap.first_capture_ms<=100 && now-b2w_transport.gap.first_head_ms<=100;
+}
+
+bool B2W_CachedHold(uint64_t hold, uint64_t serial, uint32_t now)
+{
+    return hold && b2w_transport.gap.owner.reason==B2W_AGE_CACHED_HEAD &&
+        b2w_transport.gap.owner.hold==hold && b2w_transport.gap.owner.cached_serial==serial &&
+        !b2w_transport.gap.first_fresh && b2w_gap_live(now);
+}
+
+static bool b2w_gap_owner(const b2w_gap_t *g, const b2w_packet_t *p, const b2wp_source_t *s)
+{
+    return p->hold==g->hold && p->attack && !p->selection && !p->blocked && p->slot==-1 &&
+        p->weapon==g->model.slot && p->game_epoch==g->game_epoch && p->pose.hand==g->hand &&
+        B2W_EpochsEqual(&p->pose.epochs,&g->epochs) &&
+        s->handle==g->handle && !memcmp(&s->model,&g->model,sizeof(g->model));
+}
+
+// This identifies an immutable ordinary held command, including after its
+// pose expires. Only b2w_packet_current(...,now) can authorise a shot.
+static bool b2w_hold_record(b2w_gap_t *g, const b2wp_record_t *r)
+{
+    const b2w_packet_t *p=&r->packet;
+    if (!p->hold || p->weapon==5 || p->weapon==10 || (r->command.buttons&~128u)!=1 ||
+        p->pose.serial<=b2w_transport.obstruction.pose.serial ||
+        !b2w_packet_current(p,p->pose.capture_ms)) return false;
+    *g=(b2w_gap_t){.hold=p->hold,.consumed_serial=p->pose.serial,.consumed_ms=p->pose.capture_ms,
+        .game_epoch=p->game_epoch,.hand=p->pose.hand,.epochs=p->pose.epochs,
+        .handle=r->source.handle,.model=r->source.model,.number=r->number};
+    return b2w_gap_owner(g,p,&r->source);
+}
+
+static bool b2w_age_only(const b2w_packet_t *p, const b2wp_source_t *s, uint32_t now)
+{
+    const b2w_packet_t *latest=&b2w_transport.publication;
+    const b2wp_source_t *owner=&b2w_transport.presentation;
+    return p->hold && (now-p->pose.head_ms>100 || now-p->pose.capture_ms>100) &&
+        b2w_packet_current(p,p->pose.capture_ms) && p->attack && !p->selection && !p->blocked &&
+        p->weapon!=5 && p->weapon!=10 && p->pose.serial>b2w_transport.obstruction.pose.serial &&
+        b2w_transport.presentation_valid && b2w_transport.attack && B2W_HoldCurrent(p->hold,now) &&
+        latest->attack && !latest->selection && !latest->blocked && latest->pose.serial>p->pose.serial &&
+        latest->weapon==p->weapon && latest->game_epoch==p->game_epoch && latest->pose.hand==p->pose.hand &&
+        s->handle==owner->handle && !memcmp(&s->model,&owner->model,sizeof(s->model));
+}
+
+bool B2W_AgedHoldAt(b2w_gap_t *out, uint32_t now)
+{
+    if (!out) return false;
+    if (b2w_transport.gap.owner.hold) {
+        if (b2w_transport.gap.resuming || !b2w_gap_live(now)) return false;
+        *out=b2w_transport.gap.owner;
+        return true;
+    }
+    const b2wp_record_t *r=&b2w_transport.last_presentation;
+    const b2w_packet_t *p=&r->packet, *latest=&b2w_transport.publication;
+    if (!b2w_transport.last_valid || !b2w_transport.last_presentation_valid ||
+        (b2w_transport.in_command && (!b2w_transport.fresh_command || !b2w_transport.current_valid)) ||
+        (r->command.buttons&~128u)!=1 || !b2w_age_only(p,&r->source,now)) return false;
+    b2w_gap_t g={0};
+    if (b2w_transport.in_command) {
+        g=b2w_transport.before_command;
+        if (!g.hold || r->number!=g.number+1 || p->pose.serial<g.consumed_serial ||
+            !b2w_gap_owner(&g,p,&r->source)) return false;
+    } else if (!b2w_hold_record(&g,r)) return false;
+
+    // The deadline belongs to the actual controller capture. Re-reading an
+    // aged queued command or retained tick cannot renew it. The successor's
+    // own head and capture must both be current when it is used.
+    g.reason=b2w_transport.in_command ? (b2w_transport.last_aged_at_bind ? B2W_AGE_BIND : B2W_AGE_COMMAND) : B2W_AGE_TICK;
+    g.cached_serial=latest->pose.serial;g.cached_ms=latest->pose.capture_ms;g.latest_head_ms=latest->pose.head_ms;
+    g.refused_serial=p->pose.serial;g.refused_ms=p->pose.capture_ms;g.refused_head_ms=p->pose.head_ms;
+    g.number=r->number;g.sequence=r->sequence;g.ordinal=r->ordinal;
+    *out=g;
+    return true;
+}
+
+// Only the synchronous game command/tick may commit a new episode. Game and
+// transport retire together after the game verifies its actual consumed hold.
+bool B2W_AcceptAgedHold(const b2w_gap_t *g, bool (*accept)(const b2w_gap_t *))
+{
+    if (b2w_transport.gap.owner.hold) return !accept && b2w_transport.gap.owner.hold==g->hold;
+    if (!accept || !accept(g)) return false;
+    b2w_transport.gap.owner=*g;b2w_transport.gap.number=g->number;
+    b2w_transport.gap.queued_serial=g->refused_serial;
+    b2w_transport.gap.first_fresh=g->cached_serial;
+    b2w_transport.retired_serial=g->refused_serial;
+    b2w_transport.current_valid=b2w_transport.last_valid=b2w_transport.last_presentation_valid=false;
+    b2w_transport.event_count=0;
+    B2WP_RetireView();
+    return true;
+}
+
+bool B2W_SuspendHold(uint64_t hold, uint64_t serial, const b2w_epochs_t *epochs,
+    const b2w_game_api_t *game, uint32_t now)
+{
+    const b2w_packet_t *p=&b2w_transport.publication;
+    const b2wp_record_t *last=&b2w_transport.last_presentation;
+    if (!hold || !game || !game->suspend_hold || b2w_transport.in_command ||
+        b2w_transport.gap.owner.hold || !b2w_transport.published || !b2w_transport.presentation_valid ||
+        !b2w_transport.last_valid || !b2w_transport.last_presentation_valid ||
+        !b2w_transport.attack || p->pose.serial!=serial || !B2W_EpochsEqual(epochs,&b2w_transport.epochs) ||
+        now-p->pose.capture_ms>100 || now-p->pose.head_ms<=100 ||
+        !b2w_packet_current(p,p->pose.capture_ms) || last->packet.pose.serial>serial ||
+        p->pose.capture_ms-last->packet.pose.capture_ms>100 ||
+        (last->command.buttons&~128u)!=1 || last->packet.pose.serial<=b2w_transport.obstruction.pose.serial)
+        return false;
+    b2w_gap_t g={.hold=hold,.cached_serial=serial,.cached_ms=p->pose.capture_ms,
+        .consumed_serial=last->packet.pose.serial,.consumed_ms=last->packet.pose.capture_ms,
+        .refused_serial=serial,.refused_ms=p->pose.capture_ms,.refused_head_ms=p->pose.head_ms,
+        .latest_head_ms=p->pose.head_ms,.number=last->number,.sequence=last->sequence,.ordinal=last->ordinal,
+        .game_epoch=p->game_epoch,.hand=p->pose.hand,.epochs=*epochs,
+        .handle=b2w_transport.presentation.handle,.model=b2w_transport.presentation.model};
+    if (!b2w_gap_owner(&g,p,&b2w_transport.presentation) ||
+        !b2w_gap_owner(&g,&last->packet,&last->source) || !game->suspend_hold(&g)) return false;
+
+    // Retain immutable bindings solely to recognise already queued input.
+    // No reader may return their aim or presentation after this boundary.
+    b2w_transport.gap.owner=g;
+    b2w_transport.gap.number=last->number;
+    b2w_transport.gap.queued_serial=g.consumed_serial;
+    b2w_transport.retired_serial=serial;
+    b2w_transport.published=b2w_transport.presentation_valid=b2w_transport.attack=false;
+    b2w_transport.current_valid=b2w_transport.last_valid=b2w_transport.last_presentation_valid=false;
+    b2w_transport.event_count=0;
+    B2WP_RetireView();
+    return true;
+}
+
 bool B2W_Publish(const b2w_packet_t *packet, uint32_t now)
 {
     if (!packet || !b2w_packet_current(packet,now) ||
@@ -75,13 +225,45 @@ bool B2W_Publish(const b2w_packet_t *packet, uint32_t now)
             packet->pose.pose_time<b2w_transport.publication.pose.pose_time))) {
         B2W_Reset(); return false;
     }
+    if (b2w_transport.gap.owner.hold) {
+        const b2w_gap_t *g=&b2w_transport.gap.owner;
+        const b2w_pose_t *previous=&b2w_transport.publication.pose;
+        // Every intervening sample must remain an ordinary held publication.
+        // Only the first independent successor establishes the command deadline.
+        if (!packet->hold || packet->hold!=g->hold) {
+            memset(&b2w_transport.gap,0,sizeof(b2w_transport.gap));
+        } else if (!b2w_gap_live(now) || !packet->attack || packet->blocked ||
+            packet->selection || packet->pose.serial!=previous->serial+1 ||
+            packet->pose.capture_ms-previous->capture_ms>100 ||
+            (!b2w_transport.gap.first_fresh && (packet->pose.capture_ms==previous->capture_ms ||
+                (int32_t)(packet->pose.head_ms-previous->head_ms)<=0))) {
+            B2W_Reset();
+            return false;
+        } else if (!b2w_transport.gap.first_fresh) {
+            b2w_transport.gap.first_fresh=packet->pose.serial;
+            b2w_transport.gap.first_capture_ms=packet->pose.capture_ms;
+            b2w_transport.gap.first_head_ms=packet->pose.head_ms;
+        }
+    }
     b2w_transport.publication=*packet; b2w_transport.published=true;
     b2w_transport.presentation_valid=false;
+    if (packet->blocked) {
+        // Even a render-only input update retires earlier muzzle/display authority.
+        // Keep the bound commands so the game can recognise their physical hold.
+        b2w_transport.obstruction=*packet;
+        B2WP_RetireView();
+    }
     return true;
 }
 bool B2W_Ready(uint32_t now)
 {
-    return b2w_transport.published && b2w_packet_current(&b2w_transport.publication,now);
+    return b2w_transport.published && !b2w_transport.publication.blocked &&
+        b2w_packet_current(&b2w_transport.publication,now);
+}
+bool B2W_HoldCurrent(uint64_t hold, uint32_t now)
+{
+    return hold && b2w_transport.published && b2w_transport.publication.hold==hold &&
+        b2w_packet_current(&b2w_transport.publication,now);
 }
 void B2W_Acknowledge(const b2w_packet_t *packet, bool accepted, uint32_t now)
 {
@@ -127,8 +309,18 @@ void B2W_Finalise(uint32_t number, const b2w_command_t *command, uint32_t now)
 {
     b2w_final_t *entry=&b2w_transport.final[number%B2W_COMMANDS];
     memset(entry,0,sizeof(*entry)); entry->number=number;
-    if (!b2w_command_valid(command) || !B2W_Ready(now)) return;
-    entry->command=*command; entry->packet=b2w_transport.publication;
+    if (b2w_transport.published) entry->packet=b2w_transport.publication;
+    if (!b2w_command_valid(command)) entry->refusal="finalise-wire";
+    else if (!b2w_transport.published) entry->refusal="finalise-no-publication";
+    else if (!b2w_packet_current(&entry->packet,now)) entry->refusal="finalise-pose";
+    else if (entry->packet.blocked && (command->buttons&1)) entry->refusal="finalise-obstruction";
+    if (entry->refusal) {
+        entry->refused_at=now;
+        entry->latest_serial=entry->packet.pose.serial;
+        entry->latest_capture_ms=entry->packet.pose.capture_ms;entry->latest_head_ms=entry->packet.pose.head_ms;
+        return;
+    }
+    entry->command=*command;
     entry->presentation=b2w_transport.presentation;
     entry->presentation_valid=b2w_transport.presentation_valid;
     entry->packet.attack=entry->packet.attack && (command->buttons&1)!=0;
@@ -145,29 +337,95 @@ void B2W_Bind(uint32_t sequence, unsigned ordinal, uint32_t number,
     b2w_bound_t *p=&b2w_transport.bound[sequence%B2W_PACKETS];
     const b2w_final_t *f=&b2w_transport.final[number%B2W_COMMANDS];
     if (!p->valid || p->sequence!=sequence || ordinal>=B2W_ORDINALS) return;
-    p->commands[ordinal].valid=false;
-    if (p->used[ordinal] || !f->valid || f->number!=number || !b2w_command_valid(wire) ||
-        !b2w_command_equal(&f->command,wire,false) || !b2w_packet_current(&f->packet,now)) return;
-    p->commands[ordinal]=*f; p->commands[ordinal].command=*wire;
+    b2w_final_t *bound=&p->commands[ordinal];
+    bound->valid=false;bound->refusal=NULL;bound->number=number;
+    if (f->number==number) bound->packet=f->packet;
+    else memset(&bound->packet,0,sizeof(bound->packet));
+    if (p->used[ordinal]) bound->refusal="bind-used-ordinal";
+    else if (f->number!=number || !f->valid) bound->refusal=f->number==number && f->refusal ? f->refusal : "bind-no-final-command";
+    else if (f->packet.pose.serial<=b2w_transport.retired_serial &&
+        (!b2w_transport.gap.owner.hold || b2w_transport.gap.owner.reason==B2W_AGE_CACHED_HEAD)) bound->refusal="bind-retired";
+    else if (!b2w_command_valid(wire) || !b2w_command_equal(&f->command,wire,false)) bound->refusal="bind-wire";
+    bool aged=!bound->refusal && !b2w_packet_current(&f->packet,now);
+    if (aged && (!f->presentation_valid || (wire->buttons&~128u)!=1 ||
+        !b2w_age_only(&f->packet,&f->presentation,now))) bound->refusal="bind-pose-or-lineage";
+    if (bound->refusal) {
+        if (f->number==number && f->refusal==bound->refusal) {
+            bound->refused_at=f->refused_at;bound->latest_serial=f->latest_serial;
+            bound->latest_capture_ms=f->latest_capture_ms;bound->latest_head_ms=f->latest_head_ms;
+        } else {
+            const b2w_pose_t *latest=&b2w_transport.publication.pose;
+            bound->refused_at=now;bound->latest_serial=latest->serial;
+            bound->latest_capture_ms=latest->capture_ms;bound->latest_head_ms=latest->head_ms;
+        }
+        return;
+    }
+    *bound=*f;bound->command=*wire;bound->aged_at_bind=aged;
 }
 bool B2W_Enter(uint32_t sequence, unsigned ordinal, const b2w_command_t *command,
     bool fresh, uint32_t now)
 {
+    const char *why="enter-backup";
+    b2w_final_t *f=NULL;
     b2w_transport.in_command=true; b2w_transport.current_valid=false;
-    b2w_transport.fresh_command=fresh;
+    b2w_transport.fresh_command=fresh;b2w_transport.refusal=NULL;
     if (!b2w_transport.requested) return false;
-    if (!fresh) return true; // Movement recovery remains; no tracked attack/select.
+    if (!fresh) {
+        if (b2w_transport.gap.owner.hold) goto reject_gap;
+        return true; // Movement recovery remains; no tracked attack/select.
+    }
+    b2w_transport.before_command.hold=0;
+    if (b2w_transport.last_valid && b2w_transport.last_presentation_valid &&
+        !b2w_hold_record(&b2w_transport.before_command,&b2w_transport.last_presentation))
+        b2w_transport.before_command.hold=0;
     b2w_transport.last_valid=false;
     b2w_transport.last_presentation_valid=false;
     b2w_transport.event_count=0;
     b2w_bound_t *p=&b2w_transport.bound[sequence%B2W_PACKETS];
-    if (!p->valid || p->sequence!=sequence || ordinal>=B2W_ORDINALS) return true;
-    b2w_final_t *f=&p->commands[ordinal];
+    if (!p->valid || p->sequence!=sequence || ordinal>=B2W_ORDINALS) { why="enter-sequence-or-ordinal";goto reject_gap; }
+    f=&p->commands[ordinal];
     bool used=p->used[ordinal]; p->used[ordinal]=true;
-    if (used || !f->valid || !b2w_command_valid(command) ||
-        !b2w_command_equal(&f->command,command,true) || !b2w_packet_current(&f->packet,now)) return true;
+    if (used) { why="enter-used-ordinal";goto reject_gap; }
+    if (!f->valid) { why=f->refusal ? f->refusal : "enter-unbound-ordinal";goto reject_gap; }
+    if (!b2w_command_valid(command) || !b2w_command_equal(&f->command,command,true)) {
+        why="enter-wire";goto reject_gap;
+    }
+    if (b2w_transport.gap.owner.hold) {
+        const b2w_gap_t *g=&b2w_transport.gap.owner;
+        if (!b2w_gap_live(now)) { why="suspended-deadline";goto reject_gap; }
+        if (f->number!=b2w_transport.gap.number+1) { why="suspended-command-order";goto reject_gap; }
+        if (!f->presentation_valid || !b2w_gap_owner(g,&f->packet,&f->presentation)) {
+            why="suspended-owner";goto reject_gap;
+        }
+        if ((command->buttons&~128u)!=1) { why="suspended-buttons";goto reject_gap; }
+        b2w_transport.gap.number=f->number;
+        if (f->packet.pose.serial<b2w_transport.gap.queued_serial) { why="suspended-sample-order";goto reject_gap; }
+        bool queued=f->packet.pose.serial<=g->refused_serial;
+        if (g->reason!=B2W_AGE_CACHED_HEAD && !b2w_packet_current(&f->packet,now))
+            queued=b2w_age_only(&f->packet,&f->presentation,now);
+        if (queued) {
+            b2w_transport.gap.queued_serial=f->packet.pose.serial;
+            return true;
+        }
+        if (!b2w_transport.gap.first_fresh || !b2w_packet_current(&f->packet,now) ||
+            !B2W_HoldCurrent(g->hold,now) || !b2w_transport.attack) { why="suspended-successor-unavailable";goto reject_gap; }
+        b2w_transport.gap.resuming=true;
+        b2w_transport.resumed_hold=g->hold;
+    }
+    if (f->packet.pose.serial<=b2w_transport.retired_serial) { why="enter-retired";goto reject_gap; }
+    bool aged=f->aged_at_bind || !b2w_packet_current(&f->packet,now);
+    if (aged && (!f->presentation_valid || (command->buttons&~128u)!=1 ||
+        !b2w_age_only(&f->packet,&f->presentation,now))) { why="enter-pose-or-lineage";goto reject_gap; }
+    if (b2w_transport.resumed_hold && f->packet.hold==b2w_transport.resumed_hold) {
+        if (!b2w_transport.gap.resuming && (int32_t)(f->number-b2w_transport.resumed_number)<=0) {
+            why="enter-replayed-command";goto reject_gap;
+        }
+        b2w_transport.resumed_number=f->number;
+    }
     b2w_transport.current=b2w_transport.last=f->packet;
+    b2w_transport.last_aged_at_bind=f->aged_at_bind;
     b2w_transport.current_valid=b2w_transport.last_valid=true;
+    if (f->packet.pose.serial<=b2w_transport.obstruction.pose.serial) return true;
     if (f->presentation_valid) {
         b2wp_record_t *r=&b2w_transport.last_presentation;
         memset(r,0,sizeof(*r));r->size=sizeof(*r);r->version=B2WP_VERSION;
@@ -175,20 +433,103 @@ bool B2W_Enter(uint32_t sequence, unsigned ordinal, const b2w_command_t *command
         r->number=f->number;r->sequence=sequence;r->ordinal=ordinal;
         b2w_transport.last_presentation_valid=true;
     }
-    return !f->packet.attack || !b2w_transport.attack;
+    return aged || !f->packet.attack || !b2w_transport.attack;
+
+reject_gap: {
+    const b2w_pose_t *latest=&b2w_transport.publication.pose;
+    b2w_gap_t detail={.sequence=sequence,.ordinal=ordinal,.observed_ms=now,.cached_serial=latest->serial,
+        .cached_ms=latest->capture_ms,.latest_head_ms=latest->head_ms};
+    if (f && (f->valid || f->refusal)) {
+        detail.number_known=true;detail.number=f->number;detail.refused_serial=f->packet.pose.serial;
+        detail.refused_ms=f->packet.pose.capture_ms;detail.refused_head_ms=f->packet.pose.head_ms;
+        if (why==f->refusal && !f->valid) {
+            detail.observed_ms=f->refused_at;detail.cached_serial=f->latest_serial;
+            detail.cached_ms=f->latest_capture_ms;detail.latest_head_ms=f->latest_head_ms;
+        }
+    }
+    if (b2w_transport.gap.owner.hold) {
+        B2W_Reset();
+        b2w_transport.in_command=true;
+        b2w_transport.fresh_command=fresh;
+    }
+    b2w_transport.refusal=why;b2w_transport.refusal_detail=detail;
+    return true;
 }
-void B2W_Leave(void) { b2w_transport.in_command=false; b2w_transport.fresh_command=false; b2w_transport.current_valid=false; }
-bool B2W_CurrentAt(b2w_packet_t *out, uint32_t now)
+}
+void B2W_Leave(void)
+{
+    if (b2w_transport.gap.resuming) memset(&b2w_transport.gap,0,sizeof(b2w_transport.gap));
+    b2w_transport.in_command=b2w_transport.fresh_command=b2w_transport.current_valid=false;
+}
+static bool b2w_consumed_at(b2w_packet_t *out, uint32_t now, bool blocked)
 {
     if (!out) return false;
     memset(out,0,sizeof(*out));
     const b2w_packet_t *p=b2w_transport.in_command ? &b2w_transport.current : &b2w_transport.last;
     bool valid=b2w_transport.in_command ? b2w_transport.current_valid : b2w_transport.last_valid;
-    if (!valid || !b2w_packet_current(p,now)) return false;
+    const char *why=NULL;
+    if (!valid) why="read-no-consumed-command";
+    else if (p->pose.serial<=b2w_transport.retired_serial) why="read-retired";
+    else if (b2w_transport.gap.resuming && !b2w_gap_live(now)) why="read-resume-deadline";
+    else if (now-p->pose.capture_ms>100) why="read-capture-expired";
+    else if (now-p->pose.head_ms>100) why="read-head-expired";
+    else if (!b2w_packet_current(p,now)) why="read-packet-invalid";
+    else if (p->hold && !B2W_HoldCurrent(p->hold,now)) why="read-hold-changed-or-expired";
+    if (why) {
+        // Keep a failed bind/enter's original observation. A later empty game
+        // read cannot replace it with an unknown command or a later clock.
+        if (!blocked && (valid || !b2w_transport.refusal)) {
+            const b2w_pose_t *latest=&b2w_transport.publication.pose;
+            b2w_gap_t d={.observed_ms=now,.cached_serial=latest->serial,.cached_ms=latest->capture_ms,
+                .latest_head_ms=latest->head_ms};
+            if (valid) {
+                d.refused_serial=p->pose.serial;d.refused_ms=p->pose.capture_ms;d.refused_head_ms=p->pose.head_ms;
+                if (b2w_transport.last_presentation_valid) {
+                    const b2wp_record_t *r=&b2w_transport.last_presentation;
+                    d.number_known=true;d.number=r->number;d.sequence=r->sequence;d.ordinal=r->ordinal;
+                }
+            }
+            b2w_transport.refusal=why;b2w_transport.refusal_detail=d;
+        }
+        return false;
+    }
+    if (!blocked) b2w_transport.refusal=NULL;
+    const b2w_packet_t *obstruction=&b2w_transport.obstruction;
+    if (p->pose.serial<=obstruction->pose.serial) {
+        // An earlier, still-valid held command can witness only the obstruction.
+        // A later clear publication cannot reinstate that command or its muzzle.
+        if (!blocked || p->hold!=obstruction->hold || (!p->attack && !p->blocked) ||
+            p->selection || p->weapon!=obstruction->weapon || p->game_epoch!=obstruction->game_epoch ||
+            p->pose.hand!=obstruction->pose.hand || !b2w_packet_current(obstruction,now)) return false;
+        // The obstruction suppresses this command without lending it a newer
+        // serial, pose or capture time. Only its own sample can renew the hold.
+        *out=*p;
+        out->blocked=true;
+        out->attack=false;
+        return true;
+    }
+    if (blocked || p->blocked) return false;
     *out=*p; out->attack=out->attack && b2w_transport.attack;
     return true;
 }
 
+
+// Called only while logging a rejected local game command or tick.
+const char *B2W_Refusal(b2w_gap_t *out)
+{
+    if (b2w_transport.refusal) { *out=b2w_transport.refusal_detail;return b2w_transport.refusal; }
+    const b2wp_record_t *r=&b2w_transport.last_presentation;
+    const b2w_packet_t *p=&r->packet,*latest=&b2w_transport.publication;
+    *out=(b2w_gap_t){.cached_serial=latest->pose.serial,.cached_ms=latest->pose.capture_ms,
+        .latest_head_ms=latest->pose.head_ms};
+    if (!b2w_transport.last_presentation_valid) return "read-no-consumed-owner";
+    out->number_known=true;out->number=r->number;out->sequence=r->sequence;out->ordinal=r->ordinal;
+    out->refused_serial=p->pose.serial;out->refused_ms=p->pose.capture_ms;out->refused_head_ms=p->pose.head_ms;
+    return "game-packet-or-presentation";
+}
+
+bool B2W_CurrentAt(b2w_packet_t *out,uint32_t now) { return b2w_consumed_at(out,now,false); }
+bool B2W_BlockedAt(b2w_packet_t *out,uint32_t now) { return b2w_consumed_at(out,now,true); }
 
 bool B2WE_OwnerAt(b2we_owner_t *out, uint32_t now)
 {
@@ -289,9 +630,10 @@ static bool b2wp_key_equal(const b2wm_key_t *a, const b2wm_key_t *b)
         a->generation==b->generation && !memcmp(a->sha256,b->sha256,sizeof(a->sha256));
 }
 bool B2WP_TryPreview(b2w_packet_t *packet, b2wp_source_t *source,
-    uint32_t handle, const void *model, const b2w_game_api_t *game, uint32_t now, bool *blocked)
+    uint32_t handle, const void *model, const b2w_game_api_t *game, uint32_t now, bool *blocked, bool *move_only)
 {
     if (blocked) *blocked=false;
+    if (move_only) *move_only=false;
     b2wm_info_t info;
     if (!packet || !source || !handle || !game || game->version!=B2W_API ||
         game->size!=sizeof(*game) || !(game->capabilities&B2W_CAP_PREVIEW) || !game->preview ||
@@ -304,11 +646,12 @@ bool B2WP_TryPreview(b2w_packet_t *packet, b2wp_source_t *source,
     if (!B2WM_Desired(model,&info.key,&value.aim,value.desired)) return false;
     b2w_packet_t candidate=*packet;
     memcpy(candidate.pose.origin,value.desired,sizeof(value.desired));
-    if (!game->preview(&candidate,value.preview)) {
-        // The independently valid model/pose could not obtain a safe game muzzle.
-        // No packet is published or changed; only this classified result may
-        // retain otherwise guarded locomotion. The renderer still has no weapon.
-        if (blocked) { *blocked=true;*source=value; }
+    b2w_muzzle_t result=game->preview(&candidate,value.preview);
+    if (result!=B2W_MUZZLE_CLEAR) {
+        // Only a physically obstructed, otherwise usable muzzle can carry a held input.
+        if (blocked) *blocked=result==B2W_MUZZLE_OBSTRUCTED;
+        if (move_only) *move_only=true;
+        *source=value;
         return false;
     }
     if (!finite_values(value.preview,3)) return false;
@@ -317,11 +660,11 @@ bool B2WP_TryPreview(b2w_packet_t *packet, b2wp_source_t *source,
 bool B2WP_Preview(b2w_packet_t *packet, b2wp_source_t *source,
     uint32_t handle, const void *model, const b2w_game_api_t *game, uint32_t now)
 {
-    return B2WP_TryPreview(packet,source,handle,model,game,now,NULL);
+    return B2WP_TryPreview(packet,source,handle,model,game,now,NULL,NULL);
 }
 bool B2WP_Publish(const b2w_packet_t *packet, const b2wp_source_t *source, uint32_t now)
 {
-    if (!packet || !source || source->size!=sizeof(*source) || source->version!=B2WP_VERSION ||
+    if (!packet || packet->blocked || !source || source->size!=sizeof(*source) || source->version!=B2WP_VERSION ||
         !source->handle || !source->model.generation || source->model.calibration!=B2WM_CALIBRATION ||
         source->model.slot!=(unsigned)packet->weapon ||
         !B2W_PoseCurrent(&source->aim,&packet->pose.epochs,now) ||

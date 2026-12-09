@@ -165,7 +165,7 @@ static bool B2_SaveServerHeader(void)
     if (B2_FreshRequested()) {
         if (version == B2_SAVE_VERSION && MSG_ReadLong() == B2_SAVE_REMAP)
             return true;
-        Com_Printf("B2 save incompatible: this candidate requires a fresh extended save; old saves were not changed.\n");
+        Com_Printf("This save is incompatible with this version of Q2RTX VR. Start a new game or load a compatible save; existing saves were not changed.\n");
         return false;
     }
     return version == SAVE_VERSION;

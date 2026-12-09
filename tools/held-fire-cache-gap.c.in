@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Togorian, to the extent of rights held in project additions.
+// Each tuple is the controller capture age, cached head age, last consumed
+// game hold age and gun frame at one observed rc.3 cancellation.
+typedef struct { const char *name; unsigned capture,head,game,frame; } cache_trace_t;
+static const cache_trace_t cache_traces[]={
+    {"trace-392",53,104,105,8}, {"trace-394",48,103,105,8},
+    {"trace-398",55,105,108,8}, {"trace-401",57,103,104,8},
+    {"trace-403",52,101,103,10}, {"trace-406",53,103,106,8}
+};
+static void no_muzzle(void)
+{
+    b2w_packet_t p;
+    b2we_owner_t o;
+    b2wp_record_t r;
+    b2we_event_t e;
+    assert(!current(&p) && !blocked(&p) && !B2WE_Owner(&o));
+    assert(!B2WP_CurrentAt(&r,now) && !B2WE_NextAt(0,&e,now));
+}
+
+static b2w_command_t bind_published(void)
+{
+    b2w_command_t wire={.buttons=engine_buttons(),.forward=71,.msec=8};
+    B2W_Finalise(++number,&wire,now);
+    B2W_BeginPacket(number);
+    B2W_Bind(number,0,number,&wire,now);
+    return wire;
+}
+
+static void consume_stale(b2w_command_t wire,uint32_t sequence,bool fresh)
+{
+    assert(B2W_Enter(sequence,0,&wire,fresh,now));
+    wire.buttons&=~BUTTON_ATTACK;
+    no_muzzle();
+    assert(wire.forward==71);
+    enter_game_command(entities+1,&wire,false);
+    assert(!(player.buttons&BUTTON_ATTACK) && !(player.latched_buttons&BUTTON_ATTACK));
+    B2W_Leave();
+}
+
+static void expire_before_server(const cache_trace_t *t,const char *name)
+{
+    unsigned before=events,paid=charges;
+    uint32_t consumed=b2w_fire.hold_ms;
+    // Grenade/BFG have no ordinary hold, but their last command was consumed now.
+    if (slot==5 || slot==10) consumed=now;
+    unsigned cap=!strcmp(name,"capture-101") ? 101 : !strcmp(name,"capture-100") ? 100 : t->capture;
+    now=consumed+t->game-cap;
+    fixture_head_ms=consumed+t->game-t->head;
+    if (!strcmp(name,"inferred-aim-expired")) {
+        b2_controller_sample.hands[hand].aim_tracked556=false;
+        b2_controller_sample.hands[hand].aim_tracked_ms556=now-180;
+    }
+    if (!strcmp(name,"mixed-fire-use")) b2tp_use=true;
+    bool attack=publication(FREE,true);
+    if (slot!=5 && slot!=10) assert(attack);
+    assert(b2c_sample_valid(&b2_controller_sample,now));
+    b2w_command_t queued=bind_published();
+    assert(queued.buttons&BUTTON_ATTACK);
+    uint64_t cached=serial;
+    now+=cap;
+    assert(now-b2_controller_sample.capture_ms==cap && now-b2_controller_sample.head_ms==t->head);
+    assert((slot==5 || slot==10) || now-b2w_fire.hold_ms==t->game);
+    if (!strcmp(name,"profile-change")) fixture_action_generation++;
+    B2W_PreServerFrame();
+    b2tp_use=true; // A concurrent request cannot leak through selector rearm.
+    observe("expired-before-server");
+    assert(!B2W_Ready(now) && !b2_controller.intent.attack && b2w_selector.rearm);
+    no_muzzle();
+    if (!strcmp(name,"changed-wire")) queued.side++;
+    consume_stale(queued,number+(!strcmp(name,"foreign-wire")),strcmp(name,"backup-wire")!=0);
+    if (!strcmp(name,"duplicate-wire")) consume_stale(queued,number,true);
+    server_tick();
+    assert(serial==cached && events==before && charges==paid && !(player.latched_buttons&BUTTON_ATTACK));
+    no_muzzle();
+    b2_controller_sample.hands[hand].aim_tracked556=true;
+    fixture_action_generation=epochs.action;
+}
+
+// The server cannot consume the fresh controller publication before its new
+// command is finalised. Inspect authority at each side of that boundary.
+static void fresh_after_server(const char *name)
+{
+    if (strcmp(name,"capture-100")) now++;
+    fixture_head_ms=now;
+    bool pending_aim=!strcmp(name,"fresh-aim-expired");
+    if (pending_aim) {
+        b2_controller_sample.hands[hand].aim_tracked556=false;
+        b2_controller_sample.hands[hand].aim_tracked_ms556=now-200;
+    }
+    uint32_t previous_number=number;
+    publication(FREE,true);
+    no_muzzle();
+    b2w_command_t wire=bind_published();
+    assert(number==previous_number+1 && !(wire.buttons&BUTTON_USE) && !b2w_selector.open);
+    bool pending_profile=!strcmp(name,"fresh-profile-change"),pending_binding=!strcmp(name,"fresh-binding-change");
+    if (pending_profile || pending_binding || pending_aim) {
+        if (pending_profile) fixture_action_generation++;
+        if (pending_binding) binding++;
+        if (pending_aim) now++;
+        B2W_PreServerFrame();
+    }
+    bool suppress=B2W_Enter(number,0,&wire,true,now);
+    if (pending_profile || pending_binding || pending_aim) { assert(suppress);no_muzzle(); }
+    if (suppress) wire.buttons&=~BUTTON_ATTACK;
+    bool crossed=!strcmp(name,"expires-after-enter");
+    if (crossed) { assert(!suppress);now++;no_muzzle(); }
+    bool owner_lost=!strcmp(name,"invalid-owner-after-enter");
+    if (owner_lost) {
+        assert(!suppress);
+        game.clients=NULL;
+        b2we_owner_t rejected;
+        assert(!B2WE_Owner(&rejected));
+    }
+    b2we_owner_t o;
+    if ((wire.buttons&BUTTON_ATTACK) && !crossed && !owner_lost) {
+        assert(B2WE_Owner(&o) && o.number==number && o.packet.pose.serial==serial);
+        assert(o.packet.pose.capture_ms==now && o.packet.pose.head_ms==fixture_head_ms);
+    }
+    enter_game_command(entities+1,&wire,false);
+    assert(!(player.latched_buttons&BUTTON_ATTACK) && !player.weapon_thunk);
+    B2W_Leave();
+    if (owner_lost) { assert(!b2w_fire.gap.hold && b2w_fire.rearm);game.clients=&player; }
+    fixture_action_generation=epochs.action;
+    b2_controller_sample.hands[hand].aim_tracked556=true;
+    observe("fresh-command");
+}
+
+static void stock_recovery(bool resume)
+{
+    unsigned before=events,paid=charges;
+    int ammo=player.pers.inventory[1];
+    bool saw_ready=false;
+    for (int i=0;i<48;i++) {
+        int frame=player.ps.gunframe;
+        bool ready=player.weaponstate==WEAPON_READY;
+        saw_ready|=ready;
+        sample_command(FREE,true,false,0);
+        assert(events==before && charges==paid);
+        assert(!(player.latched_buttons&BUTTON_ATTACK) && !(engine_buttons()&BUTTON_USE));
+        server_tick();
+        if (events!=before) {
+            assert(ready && saw_ready && resume);
+            break;
+        }
+        if (!ready && player.weaponstate==WEAPON_FIRING)
+            assert(player.ps.gunframe==frame+1 || (slot==4 && frame==14 && player.ps.gunframe==32));
+        if (!ready && player.weaponstate==WEAPON_READY)
+            assert(player.ps.gunframe==(slot==2 ? 19 : 33));
+        if (ready && resume) break; // A second READY tick would be late.
+    }
+    if (resume) {
+        int cost=slot==2 ? 2 : 1;
+        check(saw_ready && events==before+cost && charges==paid+1 && flashes==charges &&
+              noises==charges && player.pers.inventory[1]==ammo-cost,
+              "fresh held command resumed on the stock READY tick",__LINE__);
+    } else {
+        assert(saw_ready && events==before && charges==paid && player.pers.inventory[1]==ammo);
+    }
+}
+
+static void cache_gap_case(const char *name)
+{
+    const cache_trace_t *t=cache_traces;
+    bool positive=false;
+    for (unsigned i=0;i<sizeof(cache_traces)/sizeof(*cache_traces);i++)
+        if (!strcmp(name,cache_traces[i].name)) { t=&cache_traces[i]; positive=true; }
+    bool partial_ssg=!strcmp(name,"partial-ssg"),chain=!strcmp(name,"partial-chaingun");
+    bool repeated=!strcmp(name,"repeat-gap");
+    bool first_shot=!strcmp(name,"pending-first-shot");
+    bool delayed=!strcmp(name,"grenade") || !strcmp(name,"bfg");
+    positive|=partial_ssg || chain || repeated || first_shot || !strcmp(name,"read-only-first") || !strcmp(name,"capture-100");
+    start_weapon(chain ? 4 : delayed ? (!strcmp(name,"grenade") ? 5 : 10) : 2,first_shot ? -2 : partial_ssg ? 1 : -1);
+    if (chain) {
+        while (player.ps.gunframe<15) { sample_command(FREE,true,false,0); server_tick(); }
+        unsigned before=events,paid=charges;
+        int ammo=player.pers.inventory[1];
+        block_after_events=(int)events+2;
+        server_tick();
+        assert(events==before+2 && bullets==events && charges==paid+1 && player.pers.inventory[1]==ammo-2);
+    } else if (first_shot) {
+        assert(!b2w_fire.owned && b2w_fire.hold && !events && !charges && player.pers.inventory[1]==100);
+    } else if (!delayed) {
+        assert(events==(partial_ssg ? 1 : 2) && volleys==events && charges==1 && player.pers.inventory[1]==98);
+        while ((unsigned)player.ps.gunframe<t->frame) server_tick();
+    }
+    block_after_events=-1;
+    if (partial_ssg || chain) {
+        // Re-establish a consumed clear command after the obstructed partial
+        // callback, while the already-paid stock cycle is still winding down.
+        sample_command(FREE,true,false,0);
+        assert(b2w_fire.recovering && !b2w_fire.hold_blocked && !b2w_fire.rearm);
+    }
+    expire_before_server(t,name);
+    if (delayed) {
+        held_ticks(12);
+        assert(!events && !charges && !b2w_fire.owned && !(player.buttons&BUTTON_ATTACK));
+        return;
+    }
+    if (!strcmp(name,"changed-world")) { epochs.world++;b2_client.world_epoch=epochs.world;combat.epoch++; }
+    if (!strcmp(name,"changed-binding")) binding++;
+    if (!strcmp(name,"changed-hand")) { hand=1-hand;fixture_dominant.integer=hand; }
+    if (!strcmp(name,"changed-model")) key.generation++;
+    if (!strcmp(name,"changed-weapon")) { player.newweapon=items+4; }
+    gclient_t replacement=player;
+    if (!strcmp(name,"changed-client")) { entities[1].client=game.clients=&replacement; }
+    if (!strcmp(name,"changed-actor")) { b2_observer=entities; }
+    if (!strcmp(name,"sample-skip")) serial++;
+    if (!strcmp(name,"focus-loss")) fixture_destination=B2C_BLOCKED;
+    if (!strcmp(name,"headset-loss")) b2_client.headset_waiting=true;
+    if (!strcmp(name,"menu")) cls.key_dest=0;
+    if (!strcmp(name,"death")) { entities[1].health=0;entities[1].deadflag=1;b2_client.combat_state.dead=true; }
+    if (!strcmp(name,"selector")) selector=.8f;
+    if (!strcmp(name,"items")) items_button=.8f;
+    if (!strcmp(name,"obstructed-first")) {
+        now++;fixture_head_ms=now;
+        assert(!publication(SOLID,true));
+    }
+    if (!strcmp(name,"second-gap") || !strcmp(name,"read-only-first") || !strcmp(name,"first-successor-expired") ||
+        !strcmp(name,"expires-after-enter")) {
+        now++;fixture_head_ms=now-55;
+        assert(publication(FREE,true));
+        no_muzzle();
+        if (!strcmp(name,"second-gap")) {
+            now+=46;
+            B2W_PreServerFrame();
+            assert(!B2W_Ready(now));
+        } else if (!strcmp(name,"first-successor-expired")) {
+            now+=35;fixture_head_ms=now;
+            assert(publication(FREE,true));
+            now+=12; // The first successor's original head has now aged beyond 100.
+        } else if (!strcmp(name,"expires-after-enter")) now+=44; // Next fresh command enters at first head age 100.
+        else now+=8;
+    }
+    if (!strcmp(name,"fresh-head-stale") || !strcmp(name,"fresh-capture-stale") || !strcmp(name,"release")) {
+        now++;fixture_head_ms=now-(!strcmp(name,"fresh-head-stale") ? 101u : 0u);
+        fixture_capture_age=!strcmp(name,"fresh-capture-stale") ? 101u : 0u;
+        assert(!publication(FREE,strcmp(name,"release")!=0));
+        fixture_capture_age=0;
+        if (!strcmp(name,"release")) {
+            assert(!b2w_selector.rearm); // This physical neutral did release the selector gate.
+            b2tp_use=false;
+        }
+    }
+    fresh_after_server(name);
+    entities[1].client=game.clients=&player;b2_observer=entities+1;player.newweapon=NULL;
+    fixture_destination=B2C_GAME;b2_client.headset_waiting=false;cls.key_dest=KEY_GAME;
+    entities[1].health=100;entities[1].deadflag=0;b2_client.combat_state.dead=false;
+    selector=items_button=0;
+    stock_recovery(positive);
+    if (repeated) {
+        for (unsigned pass=0;pass<2;pass++) {
+            held_ticks(2);
+            expire_before_server(&cache_traces[pass+1],name);
+            fresh_after_server(name);
+            stock_recovery(true);
+        }
+        assert(events==8 && charges==4 && player.pers.inventory[1]==92);
+    }
+}

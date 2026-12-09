@@ -8,13 +8,15 @@
 #define B2_WEAPON_BRIDGE_H
 #include "b2_weapon.h"
 #include "b2_weapon_model.h"
-#define B2W_API 0x42325709u
+#define B2W_API 0x4232570du
 struct b2rm_request_s;
 struct b2tp_request_s;
 struct b2tp_preview_s;
 #define B2W_CONTEXT_REQUESTED 1u
 #define B2W_CONTEXT_NEW_COMMAND 2u
 #define B2W_CONTEXT_COMMAND 4u
+#define B2W_CONTEXT_SUSPENDED 8u
+#define B2W_CONTEXT_RESUMING 16u
 #define B2W_CAP_INVENTORY 1u
 #define B2W_CAP_PREVIEW 2u
 #define B2W_CAP_SELECTION 4u
@@ -29,13 +31,31 @@ typedef struct {
     uint32_t selection_ms, game_epoch;
     int slot, weapon;
     bool attack;
+    uint64_t hold; // First sample of this continuous, admitted mapped Fire input.
+    bool blocked;  // Command-bound obstruction witness. Never an aiming pose.
 } b2w_packet_t;
+typedef enum { B2W_MUZZLE_INVALID, B2W_MUZZLE_CLEAR, B2W_MUZZLE_OBSTRUCTED } b2w_muzzle_t;
 typedef struct {
     uint32_t epoch;
     uint16_t owned, available;
     int current, pending;
     bool ready;
 } b2w_inventory_t;
+
+enum { B2W_AGE_CACHED_HEAD, B2W_AGE_BIND, B2W_AGE_COMMAND, B2W_AGE_TICK };
+// Identifies a previously armed input across a firing pose's expiry. It contains
+// no firing pose, command or button and cannot authorise an emission.
+typedef struct {
+    uint64_t hold, consumed_serial, cached_serial;
+    uint32_t consumed_ms, cached_ms, game_epoch, handle;
+    uint64_t refused_serial;
+    uint32_t refused_ms, refused_head_ms, latest_head_ms, number, sequence, ordinal, observed_ms;
+    unsigned reason;
+    bool number_known; // A diagnostic may have no immutable bound command.
+    unsigned hand;
+    b2w_epochs_t epochs;
+    b2wm_key_t model;
+} b2w_gap_t;
 
 // One completed stock fire call, owned by an immutable consumed command.
 // Kept in the optional private API; never in public game or save structures.
@@ -93,6 +113,12 @@ typedef struct {
     bool (*teleport_enabled)(void);
     bool (*teleport_current)(struct b2tp_request_s *);
     bool (*teleport_result)(uint32_t,bool,const float[3],uint8_t,uint8_t);
+    // Suppression only. A blocked or overtaken held command retains its own
+    // pose and timestamps and has no firing or presentation authority.
+    bool (*blocked)(b2w_packet_t *out);
+    // Game command/tick only. Opens a non-firing episode on exact age-only proof.
+    bool (*aged_hold)(b2w_gap_t *out, bool (*accept)(const b2w_gap_t *));
+    const char *(*refusal)(b2w_gap_t *detail);
 } b2w_host_t;
 // Authoritative private held-grenade lifecycle, never inferred from animation.
 enum { B2WG_INVALID, B2WG_READY, B2WG_HELD, B2WG_RELEASED, B2WG_DETONATED, B2WG_INTERRUPTED };
@@ -105,12 +131,13 @@ typedef struct {
 typedef struct {
     unsigned size, version, capabilities;
     bool (*inventory)(b2w_inventory_t *out);
-    bool (*preview)(const b2w_packet_t *packet, float corrected[3]);
+    b2w_muzzle_t (*preview)(const b2w_packet_t *packet, float corrected[3]);
     bool (*select)(uint64_t token, int slot);
     void (*reset)(void);
     bool (*grenade)(const b2we_owner_t *owner, b2wg_state_t *out);
     bool (*motion)(b2wn_state_t *out);
     bool (*teleport_preview)(const b2w_packet_t *,float,struct b2tp_preview_s *);
+    bool (*suspend_hold)(const b2w_gap_t *);
 } b2w_game_api_t;
 typedef bool (*b2w_get_api_t)(unsigned version, unsigned size,
     const b2w_host_t *host, b2w_game_api_t *out);
@@ -128,6 +155,16 @@ bool B2W_Enter(uint32_t sequence, unsigned ordinal, const b2w_command_t *command
     bool fresh, uint32_t now);
 void B2W_Leave(void);
 bool B2W_CurrentAt(b2w_packet_t *out, uint32_t now);
+bool B2W_BlockedAt(b2w_packet_t *out, uint32_t now);
+bool B2W_HoldCurrent(uint64_t hold, uint32_t now);
+bool B2W_SuspendHold(uint64_t hold, uint64_t serial, const b2w_epochs_t *epochs,
+    const b2w_game_api_t *game, uint32_t now);
+bool B2W_CachedHold(uint64_t hold, uint64_t serial, uint32_t now);
+bool B2W_AgedHoldAt(b2w_gap_t *out, uint32_t now);
+const char *B2W_Refusal(b2w_gap_t *detail);
+bool B2W_AcceptAgedHold(const b2w_gap_t *gap, bool (*accept)(const b2w_gap_t *));
+bool B2W_AgedHold(b2w_gap_t *out, bool (*accept)(const b2w_gap_t *));
+bool B2W_Blocked(b2w_packet_t *out);
 unsigned B2W_Context(void);
 void B2W_PreServerFrame(void);
 bool B2W_Current(b2w_packet_t *out);

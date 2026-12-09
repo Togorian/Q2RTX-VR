@@ -10,6 +10,36 @@
 #undef world
 #include "b2_weapon_ui.h"
 static b2w_host_t b2w_host;
+static cvar_t *b2_game_fire_trace;
+static unsigned b2w_game_trace_count;
+static const char *b2w_last_clip[2];
+#define B2W_GAME_TRACING (b2_game_fire_trace && b2_game_fire_trace->value!=0 && b2w_game_trace_count<255)
+static void b2w_game_trace_count_line(void)
+{
+    if (++b2w_game_trace_count==255) gi.dprintf("B2_FIRE_GAME trace_limit=256\n");
+}
+static bool b2w_trace_clip_held(void);
+static void b2w_trace_clip(const b2w_packet_t *p, bool animated, const char *why, float distance,
+    const float *eye, const float *desired)
+{
+    const char *last=b2w_last_clip[animated];
+    if ((last && !strcmp(why,last)) || (!strcmp(why,"clear") && !last)) return;
+    b2w_last_clip[animated]=!strcmp(why,"clear")?NULL:why;
+    if (eye && desired)
+        gi.dprintf("B2_FIRE_GAME why=clip-%s phase=%s ms=%u sample=%llu slot=%d distance=%.3f "
+            "server_eye=%.3f/%.3f/%.3f desired=%.3f/%.3f/%.3f\n",why,animated?"animated":"desired",
+            b2w_host.milliseconds(),(unsigned long long)p->pose.serial,p->weapon,distance,
+            eye[0],eye[1],eye[2],desired[0],desired[1],desired[2]);
+    else
+        gi.dprintf("B2_FIRE_GAME why=clip-%s phase=%s ms=%u sample=%llu slot=%d distance=%.3f\n",
+            why,animated?"animated":"desired",b2w_host.milliseconds(),
+            (unsigned long long)p->pose.serial,p->weapon,distance);
+    b2w_game_trace_count_line();
+}
+#define B2W_TRACE_CLIP(p, animated, why, distance) do { \
+    if (B2W_GAME_TRACING && (p) && ((p)->attack || (p)->hold || b2w_trace_clip_held())) \
+        b2w_trace_clip((p),(animated),(why),(distance),NULL,NULL); \
+} while (0)
 static uint64_t b2w_selection_seen;
 static uint32_t b2w_selection_owner, b2w_selection_world;
 static const char *const b2w_items[12]={"Blaster","Shotgun","Super Shotgun","Machinegun",
@@ -115,33 +145,62 @@ static bool b2w_game_packet(const b2w_packet_t *p, edict_t *ent)
     vec3_t cross; CrossProduct(basis[0],basis[2],cross);
     return DotProduct(cross,basis[1])>.98f;
 }
-static bool b2wn_clip(edict_t *ent, const float desired[3], float corrected[3])
+static b2w_muzzle_t b2wn_clip_sample(edict_t *ent, const float desired[3], float corrected[3],
+    const b2w_packet_t *packet, bool animated)
 {
-    if (!ent || !desired || !corrected) return false;
+    if (!ent || !desired || !corrected) return B2W_MUZZLE_INVALID;
     VectorClear(corrected);
     vec3_t eye,delta,end;
     VectorCopy(ent->s.origin,eye); eye[2]+=(float)ent->viewheight;
     VectorSubtract(desired,eye,delta);
     float distance=VectorLength(delta);
-    if (!isfinite(distance) || distance>96) return false;
+    if (!isfinite(distance) || distance>96) {
+        if (B2W_GAME_TRACING && packet && (packet->attack || packet->hold || b2w_trace_clip_held()))
+            b2w_trace_clip(packet,animated,"invalid-range",distance,eye,desired);
+        return B2W_MUZZLE_INVALID;
+    }
     VectorCopy(desired,end);
     trace_t tr=gi.trace(eye,NULL,NULL,end,ent,MASK_SHOT);
-    if (tr.startsolid || tr.allsolid || !isfinite(tr.fraction) || tr.fraction<0 || tr.fraction>1) return false;
+    if (!isfinite(tr.fraction) || tr.fraction<0 || tr.fraction>1) {
+        B2W_TRACE_CLIP(packet,animated,"invalid-first-trace",distance);return B2W_MUZZLE_INVALID;
+    }
+    if (tr.startsolid || tr.allsolid) {
+        B2W_TRACE_CLIP(packet,animated,"obstructed-start",distance);return B2W_MUZZLE_OBSTRUCTED;
+    }
     VectorCopy(desired,end);
     if (tr.fraction<1) {
-        if (distance<=1 || distance*tr.fraction<=1) return false;
+        if (distance<=1 || distance*tr.fraction<=1) {
+            B2W_TRACE_CLIP(packet,animated,"obstructed-clearance",distance);return B2W_MUZZLE_OBSTRUCTED;
+        }
         VectorMA(eye,(distance*tr.fraction-1)/distance,delta,end);
     }
     tr=gi.trace(eye,NULL,NULL,end,ent,MASK_SHOT);
-    if (tr.startsolid || tr.allsolid || tr.fraction!=1) return false;
+    if (!isfinite(tr.fraction) || tr.fraction<0 || tr.fraction>1) {
+        B2W_TRACE_CLIP(packet,animated,"invalid-corrected-trace",distance);return B2W_MUZZLE_INVALID;
+    }
+    if (tr.startsolid || tr.allsolid || tr.fraction!=1) {
+        B2W_TRACE_CLIP(packet,animated,"obstructed-corrected",distance);return B2W_MUZZLE_OBSTRUCTED;
+    }
     tr=gi.trace(end,NULL,NULL,end,ent,MASK_SHOT);
-    if (tr.startsolid || tr.allsolid || tr.fraction!=1) return false;
-    VectorCopy(end,corrected); return true;
+    if (!isfinite(tr.fraction) || tr.fraction<0 || tr.fraction>1) {
+        B2W_TRACE_CLIP(packet,animated,"invalid-endpoint-trace",distance);return B2W_MUZZLE_INVALID;
+    }
+    if (tr.startsolid || tr.allsolid || tr.fraction!=1) {
+        B2W_TRACE_CLIP(packet,animated,"obstructed-endpoint",distance);return B2W_MUZZLE_OBSTRUCTED;
+    }
+    if (B2W_GAME_TRACING && b2w_last_clip[animated])
+        B2W_TRACE_CLIP(packet,animated,"clear",distance);
+    VectorCopy(end,corrected); return B2W_MUZZLE_CLEAR;
 }
-static bool b2w_preview(const b2w_packet_t *packet, float corrected[3])
+// Existing teleport preview has no tracked Fire packet.
+#define b2wn_clip(ent,desired,corrected) b2wn_clip_sample((ent),(desired),(corrected),NULL,false)
+static b2w_muzzle_t b2w_preview(const b2w_packet_t *packet, float corrected[3])
 {
     edict_t *ent=b2w_live_player();
-    return b2w_game_packet(packet,ent) && b2wn_clip(ent,packet->pose.origin,corrected);
+    if (!b2w_game_packet(packet,ent)) {
+        B2W_TRACE_CLIP(packet,false,"invalid-game-packet",-1.f);return B2W_MUZZLE_INVALID;
+    }
+    return b2wn_clip_sample(ent,packet->pose.origin,corrected,packet,false);
 }
 static bool b2w_select(uint64_t token, int slot)
 {
@@ -164,15 +223,17 @@ static bool b2w_select(uint64_t token, int slot)
 #include "b2_teleport_game264.inc"
 static bool b2w_grenade(const b2we_owner_t *owner, b2wg_state_t *out);
 static bool b2wn_motion(b2wn_state_t *out);
+static bool b2w_fire_suspend_hold(const b2w_gap_t *gap);
 q_exported bool GetB2WeaponAPI(unsigned version, unsigned size,
     const b2w_host_t *host, b2w_game_api_t *out)
 {
     if (version!=B2W_API || size!=sizeof(b2w_game_api_t) || !out || !host ||
         host->version!=B2W_API || host->size!=sizeof(*host) || !host->milliseconds || !host->current || !host->context ||
-        !host->emission_owner || !host->emitted || !host->nominal_enabled || !host->nominal || !host->room_current || !host->room_accepted || !host->teleport_enabled || !host->teleport_current || !host->teleport_result) return false;
+        !host->emission_owner || !host->emitted || !host->nominal_enabled || !host->nominal || !host->room_current || !host->room_accepted || !host->teleport_enabled || !host->teleport_current || !host->teleport_result || !host->blocked || !host->aged_hold || !host->refusal) return false;
     b2w_host=*host;
+    if (!b2_game_fire_trace) b2_game_fire_trace=gi.cvar("b2_fire_recovery_trace","0",0);
     *out=(b2w_game_api_t){sizeof(*out),B2W_API,B2W_CAP_INVENTORY|B2W_CAP_PREVIEW|B2W_CAP_SELECTION|B2W_CAP_FIRE,
-        b2w_inventory,b2w_preview,b2w_select,b2w_game_reset,b2w_grenade,b2wn_motion,b2tp_game_preview};
+        b2w_inventory,b2w_preview,b2w_select,b2w_game_reset,b2w_grenade,b2wn_motion,b2tp_game_preview,b2w_fire_suspend_hold};
     return true; // Tracked mode remains opt-in; the host and game retain per-command firing guards.
 }
 #pragma pop_macro("world")

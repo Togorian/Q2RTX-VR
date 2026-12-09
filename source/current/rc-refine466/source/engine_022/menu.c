@@ -32,6 +32,18 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "../vr_menu466.inc"
 #include "b2_repeat304.inc"
 
+static int B2CH_RepeatSteps(const menuSlider_t *slider,int direction)
+{
+    int field=B2CH_Field(slider);
+    if (field<B2_CH_RED || field>B2_CH_BLUE || !b2vr_stepping ||
+        (b2vr_repeat.owner!=1 && b2vr_repeat.owner!=2) ||
+        b2vr_repeat.menu!=slider->generic.parent || b2vr_repeat.item!=&slider->generic ||
+        B2VR_DirectionKey304(b2vr_repeat.key)!=(direction>0?K_RIGHTARROW:K_LEFTARROW)) return 1;
+    uint32_t held=b2vr_repeat.stepped-b2vr_repeat.started;
+    // Small early increments retain fine control before the full-range sweep.
+    return held>=1800?24:held>=1400?16:held>=1000?8:held>=700?4:held>=400?2:1;
+}
+
 /*
 ===================================================================
 
@@ -1531,6 +1543,9 @@ static void Slider_Push(menuSlider_t *s)
 {
     s->modified = false;
     s->curvalue = B2VR_SnapSlider(s)?b2_snap_value256(s->cvar->value):Q_circ_clipf(s->cvar->value, s->minvalue, s->maxvalue);
+    int crosshair_field=B2CH_Field(s);
+    if (crosshair_field>=0)
+        s->curvalue=b2_crosshair_value((unsigned)crosshair_field,s->cvar->value);
     // Normalise an older archived radius when its VR control is opened.
     if(B2G_BloomSlider316(s) && !strcmp(s->cvar->name,"bloom_sigma") && s->cvar->value>s->maxvalue)
         B2G_BloomLive312(s);
@@ -1538,6 +1553,7 @@ static void Slider_Push(menuSlider_t *s)
 
 static void Slider_Pop(menuSlider_t *s)
 {
+    if (s->modified && B2CH_Live(s)) return;
     if (s->modified && B2G_BloomSlider316(s)) {
         B2G_BloomLive312(s);
     } else if (s->modified) {
@@ -1621,6 +1637,7 @@ static menuSound_t Slider_MouseMove(menuSlider_t *s)
     s->modified = true;
     s->curvalue = B2VR_SnapSlider(s)?b2_snap_stops256[Q_rint(Q_clipf(pos,0,1)*4)]:s->minvalue + steps * s->step;
     B2G_BloomLive312(s);
+    B2CH_Live(s);
     return QMS_SILENT;
 }
 
@@ -1631,11 +1648,13 @@ static menuSound_t Slider_Key(menuSlider_t *s, int key)
         s->modified = true;
         s->curvalue = s->maxvalue;
         B2G_BloomLive312(s);
+        B2CH_Live(s);
         return QMS_MOVE;
     case K_HOME:
         s->modified = true;
         s->curvalue = s->minvalue;
         B2G_BloomLive312(s);
+        B2CH_Live(s);
         return QMS_MOVE;
     case K_MOUSE1:
         return Slider_Click(s);
@@ -1653,7 +1672,8 @@ Slider_DoSlide
 static menuSound_t Slider_DoSlide(menuSlider_t *s, int dir)
 {
     s->modified = true;
-    float value=s->curvalue+dir*s->step;
+    int steps=B2CH_RepeatSteps(s,dir);
+    float value=s->curvalue+dir*s->step*(float)steps;
     if (B2VR_SnapSlider(s)) {
         int index=b2_snap_index256(s->curvalue)+dir;
         value=b2_snap_stops256[max(0,min(4,index))];
@@ -1662,11 +1682,12 @@ static menuSound_t Slider_DoSlide(menuSlider_t *s, int dir)
         value = s->minvalue + (stop + dir) * s->step;
     } else if (B2VR_Styled(s->generic.parent)) {
         float offset=(s->curvalue-s->minvalue)/s->step;
-        value=s->minvalue+(dir>0?floorf(offset)+1.f:ceilf(offset)-1.f)*s->step;
+        value=s->minvalue+(dir>0?floorf(offset)+(float)steps:ceilf(offset)-(float)steps)*s->step;
     }
     s->curvalue = B2VR_Styled(s->generic.parent) ? Q_clipf(value,s->minvalue,s->maxvalue) :
         Q_circ_clipf(value,s->minvalue,s->maxvalue);
     B2G_BloomLive312(s);
+    B2CH_Live(s);
 
     if (s->generic.change) {
         menuSound_t sound = s->generic.change(&s->generic);

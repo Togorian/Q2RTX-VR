@@ -1,8 +1,10 @@
 # Comparison with pristine Quake II RTX 1.8.1
 
-Official NVIDIA commit `2ab526ae3840a42f0e92a888d0384c8603d0d6ff`: [immutable archive](https://github.com/NVIDIA/Q2RTX/archive/2ab526ae3840a42f0e92a888d0384c8603d0d6ff.zip). ZIP SHA256 `07829b8f1f37e67b914319f2324002d49c73e7f83f5ec1cf1bd7ac316ac1a891`. The machine-readable historical mapping is `docs/UPSTREAM-COMPARISON.json` inside extracted corresponding source. Its classifications and hashes apply to the recorded comparison; subsequent source edits are not reclassified here.
+Official NVIDIA commit `2ab526ae3840a42f0e92a888d0384c8603d0d6ff`: [immutable archive](https://github.com/NVIDIA/Q2RTX/archive/2ab526ae3840a42f0e92a888d0384c8603d0d6ff.zip). ZIP SHA256 `07829b8f1f37e67b914319f2324002d49c73e7f83f5ec1cf1bd7ac316ac1a891`. The [machine-readable mapping](UPSTREAM-COMPARISON.json) records the historical comparison. Its classifications and hashes describe that snapshot; subsequent source edits are not reclassified here.
 
-The renamed selected server `save-r2.c` maps to official `src/server/save.c` by role and corresponding save functions. All other unmatched selected engine units were reviewed: five named project VR/diagnostic/math units remain without an official file; no further renamed stock selected unit was identified. New runtime interface headers are project additions. No-counterpart, unique basename and separately versioned vendor classifications do not prove independent authorship or resolve legal ancestry.
+The mapping compares files with this one NVIDIA release archive. A no-counterpart classification means the comparison does not classify the origin of project additions, separately versioned dependencies or generated files. File-name matches and byte differences do not by themselves establish authorship.
+
+In the recorded review, the renamed selected server `save-r2.c` maps to official `src/server/save.c` by role and corresponding save functions. All other unmatched selected engine units were reviewed: five named project VR/diagnostic/math units had no official file; no further renamed stock selected unit was identified. New runtime interface headers are project additions.
 
 Historically recorded differing engine files are listed below, with the targeted corrections identified above; separately versioned dependencies remain in the machine-readable mapping. Original upstream notices remain.
 
@@ -1425,8 +1427,10 @@ The curl copy `source/baseline/b2-consolidated215/inputs/origin-046/upstream/ext
 - `source/current/view-startup360/source/engine_042/common.c` → `src/common/common.c`
 
 
-The renderer-services change adds `source/current/renderer-services557/source/vkpt_vr_services.h` as a project interface with no official upstream counterpart. All current materialised-source hashes/status are refreshed in the machine-readable mapping; original provenance fields remain.
+## Recorded updates
 
-12 November 2026: current hashes/status include the local single-player boundaries and product resources/icon. The official NVIDIA 1.8.1 archive and original provenance fields are unchanged. The replacement icon is original project geometry, not an assertion of upstream authorship.
+The renderer-services checkpoint added `source/current/renderer-services557/source/vkpt_vr_services.h` as a project interface with no official upstream counterpart. The machine-readable mapping records the materialised-source hashes and statuses from that checkpoint; original provenance fields remain.
+
+12 November 2026 snapshot: the recorded hashes and statuses include the local single-player boundaries and product resources/icon. The official NVIDIA 1.8.1 archive and original provenance fields are unchanged. The replacement icon is original project geometry, not an assertion of upstream authorship.
 
 14 November 2026 addendum: `source/current/renderer-services557/source/qvk_state582.h` is an extraction of the state declarations from upstream `src/refresh/vkpt/vkpt.h`, with the project adaptations retained. It is upstream-derived, not an original interface with no counterpart. Historical comparison hashes above remain observations of their stated snapshot.

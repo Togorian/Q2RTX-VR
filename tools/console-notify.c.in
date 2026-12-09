@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Togorian, to the extent of rights held in project additions.
+// Selected console/logging functions run with bounded memory-backed output sinks.
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#define assert(x) do{if(!(x)){fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x);exit(86);}}while(0)
+#define Q_assert assert
+#ifdef min
+#undef min
+#endif
+#define min(a,b) ((a)<(b)?(a):(b))
+#define MAXPRINTMSG 4096
+#define MAX_QPATH 64
+#define MAX_STRING_CHARS 4096
+#define CHAR_HEIGHT 8
+#define CHAR_WIDTH 8
+#define UI_DRAWCURSOR 1
+#define KEY_GAME 1
+#define KEY_MENU 2
+#define KEY_CONSOLE 4
+#define KEY_MESSAGE 8
+#define ca_active 3
+#define ERR_FATAL 1
+typedef unsigned char byte;
+typedef int qhandle_t,netadr_t,load_state_t,color_index_t;
+typedef union {uint32_t u32;byte u8[4];} color_t;
+typedef struct {int visibleChars;} inputField_t;
+typedef struct {inputField_t inputLine;} commandPrompt_t;
+typedef struct {int integer;const char *string;} cvar_t;
+enum {COLOR_NONE,COLOR_ALT,COLOR_GREEN,COLOR_YELLOW,COLOR_RED,COLOR_CYAN};
+typedef enum {PRINT_ALL,PRINT_TALK,PRINT_DEVELOPER,PRINT_WARNING,PRINT_ERROR,PRINT_NOTICE} print_type_t;
+/* CONSOLE_TYPES */
+static console_t con,legacy;
+static struct {int state,key_dest;unsigned realtime;} cls;
+static cvar_t notifytime={3000,""},notifylines={16,""},timestamps,stampformat={0,""},scroll;
+static cvar_t *con_notifytime=&notifytime,*con_notifylines=&notifylines,*con_timestamps=&timestamps,
+    *con_timestampsformat=&stampformat,*con_scroll=&scroll;
+static int notify_count,notify_rows[CON_TIMES];
+static char notify_text[CON_TIMES][CON_LINEWIDTH+1];
+static int Com_FormatLocalTime(char *out,int size,const char *format)
+{(void)format;const char *s="[T] ";int n=min(size-1,4);if(n<0)n=0;memcpy(out,s,(size_t)n);out[n]=0;return n;}
+static float SCR_FadeAlpha(unsigned time,int duration,int fade)
+{(void)fade;return cls.realtime-time<(unsigned)duration?1.f:0.f;}
+static void Con_DrawLine(int v,int row,float alpha)
+{(void)v;assert(alpha>0);consoleLine_t *line=&con.text[row&CON_TOTALLINES_MASK];
+ if(!line->text[0])return;assert(notify_count<CON_TIMES);notify_rows[notify_count]=row;
+ memcpy(notify_text[notify_count],line->text,CON_LINEWIDTH);notify_text[notify_count++][CON_LINEWIDTH]=0;}
+static void R_ClearColor(void){}
+static void R_DrawString(int x,int y,int flags,int size,const char *text,qhandle_t font)
+{(void)x;(void)y;(void)flags;(void)size;(void)text;(void)font;}
+static void IF_Draw(inputField_t *f,int x,int y,int flags,qhandle_t font)
+{(void)f;(void)x;(void)y;(void)flags;(void)font;}
+/* CONSOLE */
+/* LEGACY */
+static void Con_Print(const char *text)
+{
+    legacy.skipNotify=con.skipNotify;legacy.color=con.color;
+    legacy_Con_Print(text);production_Con_Print(text);
+    assert(con.current==legacy.current&&con.display==legacy.display&&con.x==legacy.x&&con.newline==legacy.newline);
+    assert(!memcmp(con.text,legacy.text,sizeof con.text));
+}
+
+static int com_printEntered,com_errorEntered,rd_target;
+static char com_errorMsg[MAXPRINTMSG];
+static qhandle_t com_logFile=1;
+static bool com_logNewline,com_conNewline;
+static cvar_t logprefix={0,""},conprefix={0,""},*logfile_prefix=&logprefix,*console_prefix=&conprefix;
+static uint64_t b2_wall_log_bytes;
+static char log_text[65536],system_text[65536],debug_text[65536];
+static size_t log_size,system_size,debug_size;
+static bool nested;
+static void Com_LPrintf(print_type_t type,const char *fmt,...);
+static void append(char *out,size_t *used,const char *text,size_t count)
+{assert(*used+count<65536);memcpy(out+*used,text,count);*used+=count;out[*used]=0;}
+static size_t Q_vscnprintf(char *out,size_t size,const char *fmt,va_list ap)
+{int n=vsnprintf(out,size,fmt,ap);assert(n>=0);return min((size_t)n,size-1);}
+static size_t Q_strlcpy(char *out,const char *text,size_t size)
+{size_t n=strlen(text);if(size){size_t copied=min(n,size-1);memcpy(out,text,copied);out[copied]=0;}return n;}
+#define Q_charascii(c) ((unsigned char)(c)&127)
+static int Cvar_VariableInteger(const char *name){assert(!strcmp(name,"b2_wall_recipe"));return 0;}
+static int FS_Write(const void *buf,size_t len,qhandle_t file)
+{assert(file==1);append(log_text,&log_size,buf,len);return (int)len;}
+static void FS_CloseFile(qhandle_t file){(void)file;assert(false);}
+static const char *Q_ErrorString(int code){(void)code;return "test";}
+static void Cvar_Set(const char *name,const char *value){(void)name;(void)value;assert(false);}
+static void Com_Error(int code,const char *text){(void)code;(void)text;assert(false);}
+static void Com_EPrintf(const char *fmt,...){(void)fmt;assert(false);}
+static void Sys_SetConsoleColor(color_index_t colour){(void)colour;}
+static void OutputDebugStringA(const char *text){append(debug_text,&debug_size,text,strlen(text));}
+static void Sys_ConsoleOutput(const char *text,size_t len)
+{append(system_text,&system_size,text,len);if(nested){nested=false;Com_LPrintf(PRINT_ERROR,"Nested fatal refusal remains visible\n");}}
+static void Com_Redirect(const char *text,size_t len){(void)text;(void)len;assert(false);}
+/* LOGGING */
+
+static void reset(int width)
+{
+    memset(&con,0,sizeof con);memset(&legacy,0,sizeof legacy);
+    con.initialized=legacy.initialized=true;con.linewidth=legacy.linewidth=width;
+    cls.state=ca_active;cls.key_dest=KEY_GAME;cls.realtime=1000;
+    timestamps.integer=scroll.integer=0;notifylines.integer=16;notifytime.integer=3000;
+    Con_CarriageRet(false);legacy_Con_CarriageRet();
+    com_printEntered=com_errorEntered=rd_target=0;com_logFile=1;
+    com_logNewline=com_conNewline=nested=false;com_errorMsg[0]=0;
+    log_size=system_size=debug_size=0;log_text[0]=system_text[0]=debug_text[0]=0;
+    logprefix.string=conprefix.string="";b2_wall_log_bytes=0;
+}
+static void draw(void){notify_count=0;memset(notify_text,0,sizeof notify_text);Con_DrawNotify();}
+static bool visible(const char *text)
+{for(int i=0;i<notify_count;i++)if(strstr(notify_text[i],text))return true;return false;}
+static void print(const char *text)
+{
+    size_t before=log_size,system_before=system_size,debug_before=debug_size;
+    Com_LPrintf(PRINT_ALL,"%s",text);
+    assert(!strcmp(log_text+before,text)&&!strcmp(system_text+system_before,text)&&!strcmp(debug_text+debug_before,text));
+    assert(!com_printEntered);
+}
+static void classification(void)
+{
+    const char *quiet[]={"B2_CONTROLLER_LOSS sample=head-age read=head-age\n",
+        "B2_INTERRUPTION hold reason=window-focus; Restore focus/headset.\n",
+        "B2_INTERRUPTION ready; release controls, then press Pause.\n"};
+    for(unsigned i=0;i<3;i++){
+        reset(126);print(quiet[i]);draw();assert(notify_count==0);
+        print("Ordinary gameplay message\n");draw();assert(visible("Ordinary gameplay"));
+    }
+    reset(126);
+    const char *ordinary[]={"B2_CONTROLLER_LOSSLESS sample=x\n","B2_CONTROLLER_LOSS\n",
+        "B2_INTERRUPTION holdover reason=x\n","B2_INTERRUPTION readying\n",
+        "B2_INTERRUPTION ready\n","B2_INTERRUPTION Pause requested; a fresh pair is required.\n",
+        "B2_STOP session stopped itself safely\n","B2_FAIL world resource refusal\n",
+        "This command is unavailable right now.\n"};
+    for(unsigned i=0;i<sizeof ordinary/sizeof *ordinary;i++)print(ordinary[i]);
+    draw();assert(notify_count==9&&visible("B2_FAIL")&&visible("Pause requested"));
+    puts("classification PASS: only three complete prefixes are quiet; other diagnostics and refusals remain visible");
+}
+static void reused_slots(void)
+{
+    reset(126);
+    for(int i=0;i<32;i++)print("Ordinary priming line\n");
+    print("B2_CONTROLLER_LOSS sample=head-age\n");
+    unsigned quiet_slot=con.times[con.current&CON_TIMES_MASK];assert(quiet_slot==0);
+    draw();assert(!visible("B2_CONTROLLER_LOSS"));
+    reset(8);char large[1024]="B2_CONTROLLER_LOSS ";size_t len=strlen(large);
+    memset(large+len,'x',600);large[len+600]='\n';large[len+601]=0;
+    for(int i=0;i<32;i++)print("old\n");
+    print(large);draw();assert(notify_count==0);
+    print("Next\n");draw();assert(visible("Next"));
+    puts("ring PASS: reused16-slot timestamps are cleared across more than16 wrapped diagnostic rows");
+}
+static void multiline_partial(void)
+{
+    reset(32);
+    print("B2_INTERRUPTION hold reason=test\ncontinuation words wrap into several diagnostic lines\nlast detail\n");
+    draw();assert(notify_count==0);
+    print("Ordinary next call\n");draw();assert(visible("Ordinary next call"));
+    reset(80);print("Prior: ");print("B2_CONTROLLER_LOSS sample=head-age");draw();assert(notify_count==0);
+    print(" partial continuation which wraps but remains quiet until the explicit boundary\nordinary after boundary\n");
+    draw();assert(notify_count==1&&visible("ordinary after boundary"));
+    reset(8);print("12345678");print("B2_CONTROLLER_LOSS sample=x\n");draw();assert(visible("12345678"));
+    reset(24);print("123456789012345");print("B2_CONTROLLER_LOSS sample=x\n");draw();assert(visible("123456789012345"));
+    reset(80);print("Ordinary prior");print("\nB2_INTERRUPTION ready; details\n");draw();assert(visible("Ordinary prior")&&!visible("B2_INTERRUPTION"));
+    print("");print("\r\n");print("Ordinary after empty and CRLF\n");draw();assert(visible("Ordinary after empty"));
+    reset(80);print("B2_CONTROLLER_LOSS partial");print("\rReplacement line\n");draw();assert(visible("Replacement line"));
+    Con_Clear_f();memset(legacy.text,0,sizeof legacy.text);legacy.display=legacy.current;
+    print("After clear\n");draw();assert(visible("After clear"));
+    puts("partial PASS: complete multiline call, partial continuations, exact-full/word-wrap boundaries, empty and CRLF calls");
+}
+static void flags_and_logging(void)
+{
+    reset(40);timestamps.integer=1;Con_CarriageRet(false);legacy_Con_CarriageRet();
+    print("B2_CONTROLLER_LOSS timestamped wrapping message\n");draw();assert(notify_count==0);
+    print("Ordinary timestamped line\n");draw();assert(visible("[T] Ordinary"));
+    Con_SkipNotify(true);print("Caller requested quiet line\n");print("B2_INTERRUPTION ready; quiet\n");
+    assert(con.skipNotify);draw();assert(!visible("Caller requested")&&!visible("B2_INTERRUPTION"));
+    Con_SkipNotify(false);print("Caller restored normal output\n");draw();assert(visible("Caller restored"));
+    reset(126);logprefix.string="[LOG] ";conprefix.string="[SYS] ";
+    Com_LPrintf(PRINT_ALL,"B2_INTERRUPTION hold details\ncontinuation\n");
+    assert(!strcmp(log_text,"[LOG] B2_INTERRUPTION hold details\n[LOG] continuation\n"));
+    assert(!strcmp(system_text,"[SYS] B2_INTERRUPTION hold details\n[SYS] continuation\n"));
+    draw();assert(notify_count==0);
+    reset(126);nested=true;Com_LPrintf(PRINT_ALL,"B2_INTERRUPTION hold details\n");
+    draw();assert(visible("Nested fatal refusal")&&!visible("B2_INTERRUPTION"));
+    assert(!strcmp(com_errorMsg,"Nested fatal refusal remains visible"));
+    assert(!strcmp(system_text,"B2_INTERRUPTION hold details\nNested fatal refusal remains visible\n"));
+    assert(!strcmp(log_text,"Nested fatal refusal remains visible\nB2_INTERRUPTION hold details\n"));
+    assert(!con.skipNotify&&!com_printEntered);
+    print("Following refusal remains visible\n");draw();assert(visible("Following refusal"));
+    cls.key_dest=KEY_CONSOLE;draw();assert(notify_count==0);
+    cls.key_dest=KEY_GAME;cls.realtime+=4000;draw();assert(notify_count==0);
+    puts("logging PASS: external skip state, timestamp text, exact log/system bytes, nested fatal/ordinary output and existing notify gates");
+}
+int main(void)
+{
+    classification();reused_slots();multiline_partial();flags_and_logging();
+    puts("PASS: console scrollback matched frozen pre-change writer after every print");return 0;
+}

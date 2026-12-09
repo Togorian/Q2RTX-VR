@@ -58,6 +58,10 @@ static int b2_video_pointer[2];
 void UI_PushMenu(menuFrameWork_t *menu)
 {
 #ifdef REFERENCE_B_B2
+    if (Cvar_VariableInteger("b2_openxr") && menu && menu->name && !Q_stricmp(menu->name,"crosshair")) {
+        menuFrameWork_t *vr=UI_FindMenu("b2_crosshair");
+        if (vr) menu=vr;
+    }
     if (Cvar_VariableInteger("b2_openxr") && menu && menu->name && !Q_stricmp(menu->name, "demos")) {
         Com_Printf("Demos are unavailable during VR.\n");
         return;

@@ -38,7 +38,7 @@ static cvar_t *cl_paused=&paused;
 static struct {
     bool stopped, lifecycle, world_waiting, world_rebinding, combat, ui_enabled;
     bool advancing, walking, turning, firing, vertical, target, headset_waiting;
-    bool ui_interrupted, ui_manual_pause, walk_ready, walk_release_required;
+    bool ui_interrupted, ui_controller_only, ui_manual_pause, walk_ready, walk_release_required;
     bool ui_paused, ui_resume_request, ui_recovery_ready, audio_pending;
     bool origin_latched, kbm_height_reference, handoff_position_pending, recenter_pending;
     struct { bool frame_open, valid; } history;
